@@ -155,21 +155,35 @@ class Lunara_Dispatch_Admin {
     }
 
     /**
-     * The state line for the newest report.
+     * The run that started and has no finish on record: at work now, or
+     * killed by the host. It is the newest history line while that line still
+     * says "started". The last run report never carries it.
      *
-     * @param array $report Newest run report.
-     * @param int   $now    Unix time.
+     * @param array $history Run history, newest first.
+     * @return array The "started" line, or an empty array.
+     */
+    public static function open_run($history) {
+        $newest = (is_array($history) && isset($history[0]) && is_array($history[0])) ? $history[0] : array();
+        return (isset($newest['status']) && 'started' === $newest['status']) ? $newest : array();
+    }
+
+    /**
+     * The state line of the Automation Health box.
+     *
+     * @param array $report   Newest finished run report.
+     * @param int   $now      Unix time.
+     * @param array $open_run The unfinished run from open_run(), if any.
      * @return string
      */
-    public static function run_state_label($report, $now) {
-        if (!is_array($report) || !isset($report['success'])) {
-            return 'Unknown';
-        }
-        if (isset($report['status']) && 'started' === $report['status']) {
-            $started = isset($report['timestamp_gmt']) ? (int) strtotime((string) $report['timestamp_gmt'] . ' UTC') : 0;
+    public static function run_state_label($report, $now, $open_run = array()) {
+        if (is_array($open_run) && !empty($open_run)) {
+            $started = isset($open_run['timestamp_gmt']) ? (int) strtotime((string) $open_run['timestamp_gmt'] . ' UTC') : 0;
             return ($started > 0 && (int) $now - $started > Lunara_Dispatch_Health::UNFINISHED_AFTER)
                 ? 'Started, never finished'
                 : 'Running';
+        }
+        if (!is_array($report) || !isset($report['success'])) {
+            return 'Unknown';
         }
         return !empty($report['success']) ? 'Healthy' : 'Needs attention';
     }
@@ -364,7 +378,10 @@ class Lunara_Dispatch_Admin {
         $next_run     = $next_run_ts ? wp_date('F j, Y g:i a', $next_run_ts) : 'Not scheduled';
         $last_run     = !empty($last_report['timestamp_gmt']) ? get_date_from_gmt($last_report['timestamp_gmt'], 'F j, Y g:i a') : 'No completed runs recorded yet';
         $health_now   = Lunara_Dispatch_Publish_Gate::now();
-        $last_state   = self::run_state_label($last_report, $health_now);
+        // 3.4.6: the stored run history, so a quiet Journal can be explained from this screen.
+        $run_history_raw = method_exists($this->plugin, 'get_run_history') ? $this->plugin->get_run_history() : array();
+        // 3.5.0: an unfinished run is the newest history line, never the report.
+        $last_state   = self::run_state_label($last_report, $health_now, self::open_run($run_history_raw));
         $last_message = !empty($last_report['message']) ? $last_report['message'] : 'No run message recorded yet.';
         // 3.5.0: what the run report and the health checks recorded.
         $health_problems  = Lunara_Dispatch_Health::problems($health_now);
@@ -378,8 +395,6 @@ class Lunara_Dispatch_Admin {
         $run_recurrence   = ($run_event && !empty($run_event->schedule)) ? (string) $run_event->schedule : 'none';
         $check_event_ts   = wp_next_scheduled(Lunara_Dispatch_Health::CHECK_HOOK);
         $schedule_set_at  = (int) get_option(Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, 0);
-        // 3.4.6: the stored run history, so a quiet Journal can be explained from this screen.
-        $run_history_raw = method_exists($this->plugin, 'get_run_history') ? $this->plugin->get_run_history() : array();
         $run_history     = self::summarize_run_history($run_history_raw);
         $runs_without_draft = self::runs_since_last_draft($run_history_raw);
         $runs_without_draft_label = empty($run_history_raw)
@@ -444,7 +459,7 @@ class Lunara_Dispatch_Admin {
                 <?php endif; ?>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Next scheduled run:</strong> <?php echo esc_html($next_run); ?></p>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Schedule:</strong> hook <code style="color:#c9a961;"><?php echo esc_html(Lunara_Dispatch_Plugin::CRON_HOOK); ?></code>, interval <code style="color:#c9a961;"><?php echo esc_html($run_recurrence); ?></code>; health check <code style="color:#c9a961;"><?php echo esc_html(Lunara_Dispatch_Health::CHECK_HOOK); ?></code> <?php echo esc_html($check_event_ts ? 'twice a day' : 'not scheduled'); ?>.<?php if ($schedule_set_at > 0) : ?> Dispatch last created its run schedule on <?php echo esc_html(wp_date('F j, Y g:i a', $schedule_set_at)); ?>.<?php endif; ?></p>
-                <p style="margin:0 0 8px; color:#cccccc;"><strong>Last run report:</strong> <?php echo esc_html($last_run); ?></p>
+                <p style="margin:0 0 8px; color:#cccccc;"><strong>Last finished run:</strong> <?php echo esc_html($last_run); ?></p>
                 <p style="margin:0 0 8px; color:<?php echo ($daily_limit > 0 && $drafts_today >= $daily_limit) ? '#ffb4a8' : '#cccccc'; ?>;"><strong>Drafts filed today:</strong> <?php echo esc_html((string) $drafts_today); ?><?php echo esc_html($daily_limit > 0 ? ' of ' . $daily_limit . '. A scheduled run stops at the limit before it calls the model.' : '. No daily limit is set.'); ?></p>
                 <p style="margin:0 0 8px; color:<?php echo empty($ai_failure) ? '#cccccc' : '#ffb4a8'; ?>;"><strong>AI provider failure on record:</strong> <?php echo esc_html(empty($ai_failure) ? 'None.' : sprintf('%s, last seen %s GMT, %d run(s) in a row. No draft and no source packet is filed until a model call works.', $ai_failure['code'], str_replace(array('T', '+00:00'), array(' ', ''), $ai_failure['at']), $ai_failure['count'])); ?></p>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Active sources:</strong> <?php echo esc_html((string) count($enabled_sources)); ?> enabled sources<?php if (!$foundation_ready && !empty($enabled_sources)) : ?> — <?php echo esc_html(implode(', ', array_map(function ($src) { return (string) ($src['label'] ?? 'Source'); }, $enabled_sources))); ?><?php endif; ?>.</p>

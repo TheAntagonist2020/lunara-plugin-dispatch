@@ -80,17 +80,21 @@ function lunara_dispatch_redacted_runtime_status( $surface = array() ) {
 		$status['updated_at'] = $timestamp_gmt;
 	}
 
-	// 3.5.0: a report that only says "started" is a run in progress, or a run
-	// the host killed. Twenty minutes is the longest a run may hold its lock.
-	if ( isset( $report['status'] ) && 'started' === $report['status'] ) {
-		$started = isset( $status['updated_at'] ) ? (int) strtotime( $status['updated_at'] . ' UTC' ) : 0;
-		if ( $started > 0 && time() - $started > 1200 ) {
+	// 3.5.0: a run that started and recorded no finish is a run the host
+	// killed. The health state holds the start as a code and a time; the
+	// report holds finished runs only. Twenty minutes is the longest a run
+	// may hold its lock.
+	$health = class_exists( 'Lunara_Dispatch_Health' ) ? Lunara_Dispatch_Health::state() : array();
+	if ( isset( $health['last_status'], $health['last_run_at'] ) && 'started' === $health['last_status'] ) {
+		$started = (int) strtotime( (string) $health['last_run_at'] . ' UTC' );
+		if ( $started > 0 && time() - $started > Lunara_Dispatch_Health::UNFINISHED_AFTER ) {
 			$status['state']   = 'attention';
 			$status['label']   = 'Run never finished';
 			$status['message'] = 'The last Dispatch run started and recorded no finish. Open Dispatch for its private diagnostics.';
 			return $status;
 		}
-	} elseif ( ( isset( $report['success'] ) && ! $report['success'] ) || ! empty( $report['retry_required'] ) ) {
+	}
+	if ( ( isset( $report['success'] ) && ! $report['success'] ) || ! empty( $report['retry_required'] ) ) {
 		$status['state']   = 'attention';
 		$status['label']   = 'Run needs attention';
 		$status['message'] = 'The last completed Dispatch run needs attention. Open Dispatch for its private diagnostics.';

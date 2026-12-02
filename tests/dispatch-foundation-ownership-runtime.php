@@ -350,19 +350,28 @@ dispatch_admin_assert( false !== strpos( $report_html, 'ai_billing_error, last s
 dispatch_admin_assert( false !== strpos( $report_html, 'The AI provider account has no credit.' ), 'The open problem is not listed in Automation Health.' );
 unset( $dispatch_admin_options['lunara_dispatch_ai_failure'] );
 
-// A run that wrote "started" and nothing else: running while it is young,
-// never finished once the lock time has passed.
-Lunara_Dispatch_Plugin::$report = array( 'timestamp_gmt' => '2026-08-29 14:25:00', 'status' => 'started', 'success' => false, 'message' => 'Run started. No finish is recorded yet.' );
+// A run that started and recorded no finish is the newest history line. The
+// report still holds the last finished run. Running while it is young, never
+// finished once the lock time has passed.
+$finished_history = Lunara_Dispatch_Plugin::$history;
+array_unshift( Lunara_Dispatch_Plugin::$history, array( 'timestamp_gmt' => '2026-08-29 14:25:00', 'status' => 'started', 'success' => false, 'message' => 'Run started. No finish is recorded yet.' ) );
 ob_start();
 $admin->settings_page();
 $running_html = ob_get_clean();
 dispatch_admin_assert( false !== strpos( $running_html, '<strong>Status:</strong> Running</p>' ), 'A run five minutes old that has not finished does not read as running.' );
-Lunara_Dispatch_Plugin::$report['timestamp_gmt'] = '2026-08-29 13:00:00';
+dispatch_admin_assert( false !== strpos( $running_html, 'Started, no finish recorded' ), 'The unfinished run is not a line of the run history.' );
+Lunara_Dispatch_Plugin::$history[0]['timestamp_gmt'] = '2026-08-29 13:00:00';
 ob_start();
 $admin->settings_page();
 $killed_html = ob_get_clean();
 dispatch_admin_assert( false !== strpos( $killed_html, '<strong>Status:</strong> Started, never finished</p>' ), 'A run that started ninety minutes ago and never finished is not shown as such.' );
-Lunara_Dispatch_Plugin::$report = $clean_report;
+// A finished run on top of an older unfinished line is healthy again.
+array_unshift( Lunara_Dispatch_Plugin::$history, array( 'timestamp_gmt' => '2026-08-29 14:15:16', 'status' => 'drafted', 'success' => true, 'created' => 1, 'message' => 'Created 1 draft post(s).' ) );
+ob_start();
+$admin->settings_page();
+$recovered_html = ob_get_clean();
+dispatch_admin_assert( false !== strpos( $recovered_html, '<strong>Status:</strong> Healthy</p>' ), 'A finished run after a killed one still reads as unfinished.' );
+Lunara_Dispatch_Plugin::$history = $finished_history;
 
 Lunara_Dispatch_Plugin::$history = array_slice( Lunara_Dispatch_Plugin::$history, 1, 2 );
 ob_start();

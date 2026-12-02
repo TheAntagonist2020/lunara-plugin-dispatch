@@ -694,7 +694,7 @@ class Lunara_Dispatch_Plugin {
         $draft_step_started = false;
 
         try {
-            // 3.5.0: the report says "started" before any slow work. A process
+            // 3.5.0: the history says "started" before any slow work. A process
             // the host kills leaves that line, so the run shows as never finished.
             $this->write_started_report();
 
@@ -715,15 +715,35 @@ class Lunara_Dispatch_Plugin {
                     return $this->file_pitches($fetched, $radar_merge);
                 }
             }
-            // 3.5.0: one item per model call. The first of the ordered list is
-            // the highest-priority fresh item; the rest wait for the next run.
+            // 3.5.0: a story older than 36 hours is not sent to the model. The
+            // feed reader drops its own. A Source Radar signal that waited
+            // longer than that is dropped here and stays in the Automation
+            // Inbox for the Desk. An approved pitch is the editor's own choice
+            // and is never dropped.
+            $stale_dropped = 0;
+            $fresh_items   = array();
+            foreach ($radar_merge['items'] as $candidate) {
+                if (is_array($candidate) && empty($candidate['pitch_id']) && 'stale' === self::run_age_state($candidate, $now)) {
+                    $stale_dropped++;
+                    continue;
+                }
+                $fresh_items[] = $candidate;
+            }
+            if ($stale_dropped > 0) {
+                $radar_merge['items'] = $fresh_items;
+                $radar_merge['accepted_signal_ids'] = array_values(array_filter(array_map(static function ($item) {
+                    return is_array($item) && !empty($item['automation_signal_id']) ? absint($item['automation_signal_id']) : 0;
+                }, $fresh_items)));
+            }
+            // One item per model call. The first of the ordered list is the
+            // highest-priority fresh item; the rest wait for the next run.
             $items        = self::order_run_items($radar_merge['items'], $now);
             $deferred_source_items = max(0, count($items) - self::MAX_ITEMS_PER_RUN);
             if ($deferred_source_items > 0) {
                 $items = array_slice($items, 0, self::MAX_ITEMS_PER_RUN);
             }
             $skipped      = $fetched['skipped_duplicates'] + count( $radar_merge['duplicate_signal_ids'] );
-            $skipped_stale = isset($fetched['skipped_stale']) ? (int) $fetched['skipped_stale'] : 0;
+            $skipped_stale = (isset($fetched['skipped_stale']) ? (int) $fetched['skipped_stale'] : 0) + $stale_dropped;
             $errors       = $fetched['errors'];
             $context_data = array(
                 'source_context_ready'      => 0,
@@ -1013,6 +1033,11 @@ class Lunara_Dispatch_Plugin {
 				$post_status,
 				$generation_context
 			);
+			if ($ai_fallback_used && !empty($created_post_ids)) {
+				// The day's one source packet is used as soon as it is filed. A
+				// later step that fails must not let a second packet through.
+				Lunara_Dispatch_Health::mark_packet_day($now);
+			}
 			$created_with_featured_image = 0;
 			$created_without_featured_image = count($created_post_ids);
 			$topic_duplicate_skips = method_exists($this->post_builder, 'get_last_topic_duplicate_skips')
@@ -1173,11 +1198,6 @@ class Lunara_Dispatch_Plugin {
                 $this->feed_fetcher->mark_seen($items);
                 $this->forget_unreadable_attempts($items);
             }
-            if ($ai_fallback_used) {
-                // The day's one source packet is used.
-                Lunara_Dispatch_Health::mark_packet_day($now);
-            }
-
             // 3.5.0: the image state goes into each stored gate verdict, and
             // the verdicts go into the report. Journal Foundation decides.
             $publish_gates = $this->collect_publish_gates($created_post_ids, true);
@@ -1301,9 +1321,29 @@ class Lunara_Dispatch_Plugin {
     }
 
     /**
+     * Age of a source item for the choice of what a run writes: fresh, stale
+     * or unknown. A feed story is judged by its publication time. A Source
+     * Radar signal has none, so a signal that waited longer than 36 hours
+     * since its capture is stale and a newer one stays unknown.
+     *
+     * @param array $item Source item.
+     * @param int   $now  Unix time.
+     * @return string fresh, stale, or unknown.
+     */
+    public static function run_age_state(array $item, $now) {
+        $state = Lunara_Dispatch_Publish_Gate::source_age_state($item['published_at'] ?? '', $now);
+        if ('unknown' === $state && !empty($item['received_at'])
+            && 'stale' === Lunara_Dispatch_Publish_Gate::source_age_state($item['received_at'], $now)) {
+            return 'stale';
+        }
+        return $state;
+    }
+
+    /**
      * Order source items for the run: highest priority first, then a fresh
-     * story before one with no usable date, then the newest. The run writes
-     * the first item only.
+     * story before one with no usable date, then the newest. A stale story
+     * goes last in its priority; run_once() drops it before this is called.
+     * The run writes the first item only.
      *
      * @param array $items Source items.
      * @param int   $now   Unix time.
@@ -1315,8 +1355,10 @@ class Lunara_Dispatch_Plugin {
             if (!is_array($item)) {
                 continue;
             }
-            $state = Lunara_Dispatch_Publish_Gate::source_age_state($item['published_at'] ?? '', $now);
-            $time  = 'unknown' === $state ? 0 : Lunara_Dispatch_Publish_Gate::source_time($item['published_at'] ?? '');
+            $state = self::run_age_state($item, $now);
+            $time  = 'unknown' === Lunara_Dispatch_Publish_Gate::source_age_state($item['published_at'] ?? '', $now)
+                ? 0
+                : Lunara_Dispatch_Publish_Gate::source_time($item['published_at'] ?? '');
             $rows[] = array(
                 'item'     => $item,
                 'priority' => isset($item['priority']) ? (int) $item['priority'] : 5,
@@ -1376,12 +1418,16 @@ class Lunara_Dispatch_Plugin {
     }
 
     /**
-     * Write the "started" line of this run to the report and the history.
-     * result() replaces it when the run finishes.
+     * Write the "started" line of this run to the run history and the health
+     * state. result() replaces the history line when the run finishes.
+     *
+     * The line never goes into the report option. Journal Foundation reads
+     * every write of that option as a finished run, and an unfinished one
+     * would raise its "needs attention" alert on every run.
      */
     private function write_started_report() {
         $this->current_run_started = current_time('mysql', true);
-        $report = array(
+        $row = array(
             'run_id'        => sanitize_text_field((string) $this->current_run_id),
             'timestamp_gmt' => $this->current_run_started,
             'started_gmt'   => $this->current_run_started,
@@ -1391,12 +1437,11 @@ class Lunara_Dispatch_Plugin {
             'message'       => 'Run started. No finish is recorded yet.',
             'created'       => 0,
         );
-        update_option(self::REPORT_OPTION, $report, false);
         $history = get_option(self::HISTORY_OPTION, array());
         if (!is_array($history)) {
             $history = array();
         }
-        array_unshift($history, $report);
+        array_unshift($history, $row);
         update_option(self::HISTORY_OPTION, array_slice($history, 0, self::HISTORY_LIMIT), false);
         Lunara_Dispatch_Health::record_started($this->current_run_id, $this->current_run_started);
     }
@@ -1630,7 +1675,11 @@ class Lunara_Dispatch_Plugin {
                 'image_reuse_allowed'   => '' !== $image_url && '' !== $origin,
                 'priority'              => 10,
                 'fingerprint'           => $fingerprint,
-                'published_at'          => sanitize_text_field( (string) ( $signal['received_at'] ?? '' ) ),
+                // 3.5.0: the capture time is not the publication time. A page
+                // of any age can be captured today, so the publication time
+                // stays unknown and the publish gate holds the draft.
+                'published_at'          => '',
+                'received_at'           => sanitize_text_field( (string) ( $signal['received_at'] ?? '' ) ),
                 'automation_signal_id'  => $signal_id,
             );
             $result['accepted_signal_ids'][] = $signal_id;

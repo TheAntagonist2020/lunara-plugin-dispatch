@@ -5,15 +5,37 @@
  * - A scheduled run stops at the day's limit before it fetches or calls the
  *   model. The limit is filterable. A manual run is counted, not stopped.
  * - One source item per model call: the highest-priority fresh item.
- * - The report says "started" before the slow work, so a killed process
- *   shows as started and never finished. The finished report replaces it.
+ * - The run history says "started" before the slow work, so a killed process
+ *   shows as started and never finished. The finished line replaces it.
+ * - The report option is written once, when the run ends. Journal Foundation
+ *   reads every write of it as a finished run and alerts on a failed one.
  * - The report keeps the feed errors and each draft's publish-gate verdict.
  * - A run no longer calls the local composer.
  *
  * Run: php tests/dispatch-run-guard-runtime.php
  */
 
+// Every option write is kept in order, the way a listener on
+// update_option_{name} would see it.
+function update_option( $key, $value, $autoload = null ) {
+	unset( $autoload );
+	$GLOBALS['dispatch_test']['options'][ $key ] = $value;
+	$GLOBALS['dispatch_test']['writes'][]        = array( 'key' => $key, 'value' => $value );
+	return true;
+}
+
 require __DIR__ . DIRECTORY_SEPARATOR . 'dispatch-run-harness-fixture.php';
+
+/** The values written to one option since the write log was last cleared. */
+function guard_writes( $key ) {
+	$values = array();
+	foreach ( isset( $GLOBALS['dispatch_test']['writes'] ) ? $GLOBALS['dispatch_test']['writes'] : array() as $write ) {
+		if ( $key === $write['key'] ) {
+			$values[] = $write['value'];
+		}
+	}
+	return $values;
+}
 
 // The local composer. If a run calls it, the test fails.
 final class Lunara_Dispatch_Cadence {
@@ -80,24 +102,57 @@ harness_check( false !== strpos( $plugin->ai_client->inputs[1], 'story-12' ) && 
 $plugin = harness_plugin();
 $plugin->feed_fetcher->items = array( harness_story( 20 ) );
 $history_before = count( get_option( $history_option, array() ) );
+$report_before  = get_option( $report_option, array() );
 $plugin->ai_client = new class() extends Harness_AI {
 	public $report_at_call  = array();
 	public $history_at_call = array();
+	public $state_at_call   = array();
 	public function generate( $news_data, array $revision = array() ) {
 		$this->report_at_call  = get_option( Lunara_Dispatch_Plugin::REPORT_OPTION, array() );
 		$this->history_at_call = get_option( Lunara_Dispatch_Plugin::HISTORY_OPTION, array() );
+		$this->state_at_call   = Lunara_Dispatch_Health::state();
 		return parent::generate( $news_data, $revision );
 	}
 };
+$GLOBALS['dispatch_test']['writes'] = array();
 $finished = $plugin->run( false );
-$mid      = $plugin->ai_client->report_at_call;
-harness_check( 'started' === ( $mid['status'] ?? '' ) && false === ( $mid['finished'] ?? null ) && $finished['run_id'] === ( $mid['run_id'] ?? '' ), 'the report did not say "started" while the run was at work' );
-harness_check( $history_before + 1 === count( $plugin->ai_client->history_at_call ) && 'started' === ( $plugin->ai_client->history_at_call[0]['status'] ?? '' ), 'the history did not get the "started" line before the slow work' );
+$mid      = $plugin->ai_client->history_at_call[0] ?? array();
+harness_check( $history_before + 1 === count( $plugin->ai_client->history_at_call ) && 'started' === ( $mid['status'] ?? '' ) && false === ( $mid['finished'] ?? null ) && $finished['run_id'] === ( $mid['run_id'] ?? '' ), 'the history did not get the "started" line before the slow work' );
+harness_check( 'started' === $plugin->ai_client->state_at_call['last_status'] && $finished['run_id'] === $plugin->ai_client->state_at_call['run_id'], 'the health state did not say "started" while the run was at work' );
+// Journal Foundation alerts on every write of the report option that says
+// success false. A run at work must leave that option alone.
+harness_check( $report_before === $plugin->ai_client->report_at_call, 'the report option changed before the run ended' );
+$report_writes = guard_writes( $report_option );
+harness_check( 1 === count( $report_writes ) && true === ( $report_writes[0]['finished'] ?? null ) && true === ( $report_writes[0]['success'] ?? null ) && 'drafted' === ( $report_writes[0]['status'] ?? '' ), 'a run that filed a draft wrote the report option more than once, or wrote an unfinished or failed report' );
 $history = get_option( $history_option, array() );
 harness_check( $history_before + 1 === count( $history ) && 'drafted' === ( $history[0]['status'] ?? '' ) && true === ( $history[0]['finished'] ?? null ), 'the finished report did not take the place of the "started" line' );
 harness_check( $mid['started_gmt'] === ( $history[0]['started_gmt'] ?? '' ), 'the finished report lost the start time' );
 $state = Lunara_Dispatch_Health::state();
 harness_check( 'drafted' === $state['last_status'] && 0 === $state['quiet_runs'], 'the health state does not show the finished run' );
+
+// A run the host kills at the model call leaves exactly what was stored at
+// that moment. Put that state back, let the worker lock run out, and look.
+$plugin = harness_plugin();
+$plugin->feed_fetcher->items = array( harness_story( 21 ) );
+$plugin->ai_client = new class() extends Harness_AI {
+	public $options_at_call = array();
+	public function generate( $news_data, array $revision = array() ) {
+		$this->options_at_call = $GLOBALS['dispatch_test']['options'];
+		return parent::generate( $news_data, $revision );
+	}
+};
+$report_before = get_option( $report_option, array() );
+$plugin->run( false );
+$GLOBALS['dispatch_test']['options'] = $plugin->ai_client->options_at_call;
+unset( $GLOBALS['dispatch_test']['options'][ Lunara_Dispatch_Plugin::LOCK_KEY ] );
+$killed_history = get_option( $history_option, array() );
+harness_check( $report_before === get_option( $report_option, array() ), 'a killed run left something in the report option' );
+harness_check( 'started' === ( $killed_history[0]['status'] ?? '' ) && 'started' === Lunara_Dispatch_Health::state()['last_status'], 'a killed run did not leave its "started" line' );
+// The next run finishes. The killed run keeps its line below it.
+$plugin = harness_plugin();
+$plugin->run( false );
+$after_kill = get_option( $history_option, array() );
+harness_check( true === ( $after_kill[0]['finished'] ?? null ) && 'started' === ( $after_kill[1]['status'] ?? '' ) && $killed_history[0]['run_id'] === ( $after_kill[1]['run_id'] ?? '' ), 'the run after a killed run took the killed run\'s line away' );
 
 // 4. The report keeps feed errors, the stale count and the gate verdicts.
 $plugin = harness_plugin();

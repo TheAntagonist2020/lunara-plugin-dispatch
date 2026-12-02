@@ -11,6 +11,7 @@ define( 'LUNARA_DISPATCH_VERSION', '3.2.8' );
 $dispatch_filters       = array();
 $dispatch_status_reads  = array( 'options' => 0, 'schedules' => 0, 'reports' => 0, 'history' => 0, 'sources' => 0 );
 $dispatch_next_run      = 1770000000;
+$dispatch_options       = array();
 $failures               = array();
 
 function dispatch_site_assert( $condition, $message ) {
@@ -35,9 +36,9 @@ function sanitize_text_field( $value ) {
 }
 
 function get_option( $key, $default = false ) {
-	global $dispatch_status_reads;
+	global $dispatch_status_reads, $dispatch_options;
 	$dispatch_status_reads['options']++;
-	return $default;
+	return isset( $dispatch_options[ $key ] ) ? $dispatch_options[ $key ] : $default;
 }
 
 function wp_next_scheduled( $hook ) {
@@ -117,6 +118,8 @@ if ( ! is_file( $module ) ) {
 	exit( 1 );
 }
 require_once $module;
+// The real health class: the status reads an unfinished run from its state.
+require_once $root . DIRECTORY_SEPARATOR . 'includes' . DIRECTORY_SEPARATOR . 'class-health.php';
 
 dispatch_site_assert( isset( $dispatch_filters['lunara_site_studio_surfaces'] ) && 1 === count( $dispatch_filters['lunara_site_studio_surfaces'] ), 'Bootstrap must register exactly one inert Site Studio filter.' );
 dispatch_site_assert( array( 'options' => 0, 'schedules' => 0, 'reports' => 0, 'history' => 0, 'sources' => 0 ) === $dispatch_status_reads, 'Loading the compatibility module must not read runtime state.' );
@@ -173,17 +176,22 @@ $attention = lunara_dispatch_redacted_runtime_status();
 dispatch_site_assert( 'attention' === ( $attention['state'] ?? '' ), 'A failed last run must report generic attention without its raw error.' );
 dispatch_site_assert( false === strpos( json_encode( $attention ), 'RAW PROVIDER ERROR SECRET' ), 'Attention status must not echo the raw last-run message.' );
 
-// 3.5.0: a report that only says "started" is a run at work while it is young.
-// Twenty minutes on, it is a run the host killed.
-$finished_report = Lunara_Dispatch_Plugin::$report;
-Lunara_Dispatch_Plugin::$report = array( 'run_id' => 'SECRET-RUN-ID-123', 'status' => 'started', 'success' => false, 'timestamp_gmt' => gmdate( 'Y-m-d H:i:s', time() - 120 ), 'message' => 'RAW PROVIDER ERROR SECRET' );
+// 3.5.0: a run at work or killed by the host is in the health state, as a
+// code and a time. The report holds finished runs only. A young start is a
+// run at work; twenty minutes on, it is a run the host killed.
+Lunara_Dispatch_Plugin::$report['success'] = true;
+$dispatch_options['lunara_dispatch_health_state'] = array( 'run_id' => 'SECRET-RUN-ID-123', 'last_status' => 'started', 'last_run_at' => gmdate( 'Y-m-d H:i:s', time() - 120 ), 'last_error_code' => '' );
 $running = lunara_dispatch_redacted_runtime_status();
 dispatch_site_assert( 'ready' === ( $running['state'] ?? '' ), 'A run that started two minutes ago must not read as a failed run.' );
-Lunara_Dispatch_Plugin::$report['timestamp_gmt'] = gmdate( 'Y-m-d H:i:s', time() - 3600 );
+$dispatch_options['lunara_dispatch_health_state']['last_run_at'] = gmdate( 'Y-m-d H:i:s', time() - 3600 );
 $killed = lunara_dispatch_redacted_runtime_status();
 dispatch_site_assert( 'attention' === ( $killed['state'] ?? '' ) && 'Run never finished' === ( $killed['label'] ?? '' ), 'A run that started an hour ago and recorded no finish must report attention.' );
 dispatch_site_assert( array() === array_values( array_diff( array_keys( $killed ), $allowed_status_keys ) ) && false === strpos( json_encode( $killed ), 'SECRET' ), 'The unfinished-run status must stay inside the redacted vocabulary.' );
-Lunara_Dispatch_Plugin::$report = $finished_report;
+dispatch_site_assert( 0 === $dispatch_status_reads['history'], 'The unfinished-run status must not read raw run history.' );
+// The run after it finished: the old start no longer counts.
+$dispatch_options['lunara_dispatch_health_state'] = array( 'last_status' => 'drafted', 'last_run_at' => gmdate( 'Y-m-d H:i:s', time() - 3600 ) );
+dispatch_site_assert( 'ready' === ( lunara_dispatch_redacted_runtime_status()['state'] ?? '' ), 'A finished run still read as unfinished.' );
+$dispatch_options = array();
 
 Lunara_Dispatch_Plugin::$report['success'] = true;
 $dispatch_next_run = false;
