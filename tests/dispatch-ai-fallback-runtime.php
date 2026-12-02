@@ -88,4 +88,28 @@ $plugin->ai_client->script   = array( new WP_Error( 'http_request_failed', 'cURL
 $next_day = $plugin->run( false );
 harness_check( ! empty( $next_day['ai_fallback_used'] ) && 2 === count( $plugin->post_builder->html ), 'the next day did not get its one source packet' );
 
+// 8. The day's packet is used the moment it is filed. Here the image step
+// fails after the packet draft exists: the run ends as an internal error and
+// the story is not marked seen. A second passing failure the same day, with a
+// newer story on top of the feed, must not file a second packet.
+$GLOBALS['dispatch_test']['now'] += 24 * HOUR_IN_SECONDS;
+$day_start = $GLOBALS['dispatch_test']['now'];
+$plugin    = harness_plugin();
+$plugin->image_handler = new class() {
+	public function assign_images_to_posts() {
+		throw new RuntimeException( 'the image host timed out' );
+	}
+};
+$plugin->feed_fetcher->items = array( harness_story( 7, array( 'published_at' => gmdate( 'c', $day_start - HOUR_IN_SECONDS ) ) ) );
+$plugin->ai_client->script   = array( new WP_Error( 'ai_rate_limit', 'Claude error: slow down.' ) );
+$broken = $plugin->run( false );
+harness_check( empty( $broken['success'] ) && 'internal_error' === ( $broken['status'] ?? '' ) && 1 === count( $plugin->post_builder->html ), 'the run with a failing image step did not file its packet and then stop on the error' );
+harness_check( ! Lunara_Dispatch_Health::packet_allowed_today( $day_start ), 'a filed packet did not use the day\'s packet when a later step failed' );
+$GLOBALS['dispatch_test']['now'] += 4 * HOUR_IN_SECONDS;
+$plugin->image_handler       = new Harness_Images();
+$plugin->feed_fetcher->items = array( harness_story( 8, array( 'published_at' => gmdate( 'c', $GLOBALS['dispatch_test']['now'] - HOUR_IN_SECONDS ) ) ), harness_story( 7, array( 'published_at' => gmdate( 'c', $day_start - HOUR_IN_SECONDS ) ) ) );
+$plugin->ai_client->script   = array( new WP_Error( 'ai_rate_limit', 'Claude error: slow down.' ) );
+$again = $plugin->run( false );
+harness_check( 1 === count( $plugin->post_builder->html ) && 'ai_failed' === ( $again['status'] ?? '' ) && array() === $plugin->feed_fetcher->seen, 'a second source packet was filed on the day a packet run broke after its draft' );
+
 fwrite( STDOUT, "Dispatch AI fallback runtime passed: {$GLOBALS['dispatch_test']['checks']} checks.\n" );

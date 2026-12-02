@@ -149,6 +149,58 @@ gate_check( true === gate_with( array( 'item' => array( 'full_context' => str_re
 // A quoted passage of four words is too short to check.
 gate_check( true === gate_with( array( 'body' => str_replace( 'and I believe that.', 'and "filmed to death" is right.', $body ) ) )['checks']['quotes']['ok'], 'a quoted passage under five words was checked' );
 
+
+// Quotes the model made up, in the shapes that slip past a check that pairs
+// marks in order. Each replaces the second paragraph, or adds one after it.
+$real      = 'We wanted a city that had not been filmed to death';
+$invented  = 'This sequel will be the greatest heist film ever made';
+$lq        = "\xE2\x80\x9C";
+$rq        = "\xE2\x80\x9D";
+$ls        = "\xE2\x80\x98";
+$rs        = "\xE2\x80\x99";
+$second    = '<p>' . $paragraphs[1] . '</p>';
+$with_p2   = static function ( $html ) use ( $body, $second ) { return str_replace( $second, $html, $body ); };
+$tail      = ' ' . $sentence;
+$fabricated = array(
+	'single typeset quote marks'                 => $with_p2( "<p>The director said {$ls}{$invented},{$rs} and meant it.{$tail}</p>" ),
+	'single straight quote marks'                => $with_p2( "<p>The director said '{$invented},' and meant it.{$tail}</p>" ),
+	'single marks around a possessive'           => $with_p2( "<p>The director said {$ls}The actors{$rs} union knows {$invented},{$rs} and meant it.{$tail}</p>" ),
+	'a stray inch mark before the quote'         => $with_p2( "<p>The 6'2\" actor told the director \"{$invented}\" on the set.{$tail}</p>" ),
+	'a stray inch mark and a quote left open'    => $with_p2( "<p>The 6'2\" actor told the director \"{$invented} and it never closed.{$tail}</p>" ),
+	'a typeset quote that runs over a paragraph' => $with_p2( "<p>The director went on: {$lq}It was hard.</p>\n<p>{$lq}{$invented} and nobody can stop us now,{$rq} the director said.{$tail}</p>" ),
+	'a straight quote that runs over a paragraph' => $with_p2( "<p>The director went on: \"It was hard.</p>\n<p>\"{$invented} and nobody can stop us now,\" the director said.{$tail}</p>" ),
+	'a quote left open at the end of a paragraph' => $with_p2( "<p>The director went on: {$lq}{$invented} and that is all there is to say about it.</p>\n<p>{$tail}</p>" ),
+	'a quote carried on with no opening mark'    => $with_p2( "<p>The director went on: {$lq}It was hard.</p>\n<p>{$invented} and nobody can stop us now,{$rq} the director said.{$tail}</p>" ),
+	'a block quote with no marks'                => $with_p2( "<p>The director put it this way.{$tail}</p>\n<blockquote><p>{$invented}.</p><cite>The director, to Example Trade</cite></blockquote>" ),
+	'an inline quote element'                    => $with_p2( "<p>The director said <q>{$invented}</q> and meant it.{$tail}</p>" ),
+	'a real quote, then a made-up one'           => $with_p2( "<p>The director said \"{$real},\" and then, with a straight face and no warning at all, \"{$invented}.\"{$tail}</p>" ),
+);
+foreach ( $fabricated as $label => $fabricated_body ) {
+	$verdict = gate_with( array( 'body' => $fabricated_body ) );
+	gate_check( false === $verdict['passed'] && array( 'quotes' ) === gate_failed( $verdict ), "a made-up quote in {$label} was not held by the quote check alone: " . json_encode( gate_failed( $verdict ) ) );
+	gate_check( false !== strpos( $verdict['checks']['quotes']['note'], 'This sequel will be' ) || false !== strpos( $verdict['checks']['quotes']['note'], 'The actors' ), "the note for {$label} does not show the passage that is not in the source" );
+}
+
+// The same shapes with a quote that is in the source pass. So do apostrophes.
+$genuine = array(
+	'single typeset quote marks'                 => $with_p2( "<p>The director said {$ls}{$real},{$rs} and meant it.{$tail}</p>" ),
+	'single straight quote marks'                => $with_p2( "<p>The director said '{$real},' and meant it.{$tail}</p>" ),
+	'a quote that runs over a paragraph'         => $with_p2( "<p>The director went on: {$lq}We wanted a city that had not been filmed.</p>\n<p>{$lq}{$real},{$rq} the director said.{$tail}</p>" ),
+	'a block quote'                              => $with_p2( "<p>The director put it this way.{$tail}</p>\n<blockquote><p>{$real}.</p><cite>The director, to Example Trade</cite></blockquote>" ),
+	'two real quotes with a long clause between' => $with_p2( "<p>The director said \"{$real},\" and then, with a straight face and no warning at all, \"a city that had not been filmed to death.\"{$tail}</p>" ),
+	'apostrophes, possessives and a decade'      => $with_p2( "<p>It's the studios{$rs} money and the actors' time, and the '90s aren't coming back for anybody's sake, so don't wait. The director said \"{$real}.\"{$tail}</p>" ),
+	'a short title in single marks'              => $with_p2( "<p>The director of 'The Long Night' said \"{$real},\" and the actors' union agreed with the plan as it stands today.{$tail}</p>" ),
+);
+foreach ( $genuine as $label => $genuine_body ) {
+	$verdict = gate_with( array( 'body' => $genuine_body ) );
+	gate_check( true === $verdict['checks']['quotes']['ok'], "a quote that is in the source was held in {$label}: " . $verdict['checks']['quotes']['note'] );
+}
+// A quote inside a quote changes its marks from one outlet to the next.
+$nested_source = str_replace( '"We wanted a city that had not been filmed to death,"', '"We wanted a city \'that had not\' been filmed to death,"', $source_text );
+gate_check( true === gate_with( array( 'item' => array( 'full_context' => $nested_source ) ) )['checks']['quotes']['ok'], 'marks inside the source quote broke the match' );
+// A body with no quote at all says so.
+gate_check( 'The body has no quoted passage of 5 or more words.' === gate_with( array( 'body' => $with_p2( "<p>{$tail}{$tail}</p>" ) ) )['checks']['quotes']['note'], 'a body with no quote does not say so' );
+
 // The editor may supply the viewing claim. Then it is his, and it stands.
 $claim_body = str_replace( 'and I believe that.', 'and I believe that. I watched it twice.', $body );
 gate_check( true === gate_with( array( 'body' => $claim_body, 'item' => array( 'editor_angle' => 'I watched it twice and the second half is the film.' ) ) )['checks']['first_person']['ok'], 'a viewing claim the editor supplied was refused' );

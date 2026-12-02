@@ -214,7 +214,7 @@ final class Lunara_Dispatch_Publish_Gate {
 			'source_fresh'   => self::check_source_fresh( $item, $now ),
 			'length'         => self::check_length( $written, $text ),
 			'voice'          => self::check_voice( $context ),
-			'quotes'         => self::check_quotes( $text, $item ),
+			'quotes'         => self::check_quotes( $written, $item ),
 			'first_person'   => self::check_first_person( $text, $item ),
 			'source_credit'  => self::check_source_credit( $body, $item ),
 			// Reported, never failed here. Journal Foundation applies the image rule.
@@ -379,30 +379,271 @@ final class Lunara_Dispatch_Publish_Gate {
 		return self::check( true, empty( $revision ) ? 'No banned phrase was found.' : 'The voice revision removed every banned phrase.' );
 	}
 
-	private static function check_quotes( $text, array $item ) {
-		$body = self::normalize_for_match( $text );
-		if ( ! preg_match_all( '/"([^"]{1,800})"/u', $body, $matches ) ) {
-			return self::check( true, 'The body has no quoted passage.' );
-		}
-		$source = self::normalize_for_match( implode( ' ', array(
+	/**
+	 * Every quoted passage of five or more words must be in the source.
+	 *
+	 * The passages are found paragraph by paragraph, before any mark is
+	 * changed, so an opening mark and a closing mark stay different. A quote
+	 * that opens and does not close in its paragraph runs to the end of that
+	 * paragraph. A stray mark cannot shift which text is read as quoted.
+	 */
+	private static function check_quotes( $written, array $item ) {
+		$source = self::quote_form( implode( ' ', array(
 			(string) ( $item['title'] ?? '' ),
 			(string) ( $item['description'] ?? '' ),
 			(string) ( $item['full_context'] ?? '' ),
 			(string) ( $item['editor_angle'] ?? '' ),
 		) ) );
-		$checked = 0;
-		foreach ( $matches[1] as $quote ) {
-			$quote = trim( $quote, " \t\n\r\0\x0B.,;:!?-" );
-			if ( count( preg_split( '/\s+/u', $quote, -1, PREG_SPLIT_NO_EMPTY ) ) < self::MIN_QUOTE_WORDS ) {
+		$checked = array();
+		foreach ( self::quoted_passages( $written ) as $passage ) {
+			$quote = trim( self::quote_form( $passage ), " \t\n\r\0\x0B.,;:!?-" );
+			if ( isset( $checked[ $quote ] ) || self::word_count( $quote ) < self::MIN_QUOTE_WORDS ) {
 				continue;
 			}
-			$checked++;
+			$checked[ $quote ] = true;
 			if ( false === strpos( $source, $quote ) ) {
-				$shown = function_exists( 'mb_substr' ) ? mb_substr( $quote, 0, 80 ) : substr( $quote, 0, 80 );
+				$shown = trim( (string) preg_replace( '/\s+/u', ' ', $passage ) );
+				$shown = function_exists( 'mb_substr' ) ? mb_substr( $shown, 0, 80 ) : substr( $shown, 0, 80 );
 				return self::check( false, 'A quoted passage is not in the source: "' . $shown . '".' );
 			}
 		}
-		return self::check( true, sprintf( '%d quoted passage(s) of %d or more words match the source.', $checked, self::MIN_QUOTE_WORDS ) );
+		if ( empty( $checked ) ) {
+			return self::check( true, sprintf( 'The body has no quoted passage of %d or more words.', self::MIN_QUOTE_WORDS ) );
+		}
+		return self::check( true, sprintf( '%d quoted passage(s) of %d or more words match the source.', count( $checked ), self::MIN_QUOTE_WORDS ) );
+	}
+
+	/**
+	 * Every passage the body presents as quoted, as plain text.
+	 *
+	 * @param string $html Body HTML without the credit paragraph.
+	 * @return string[]
+	 */
+	public static function quoted_passages( $html ) {
+		$html     = (string) preg_replace( '/<!--.*?-->/s', ' ', (string) $html );
+		$passages = array();
+
+		// A block quote and an inline quote element are quotes with no marks.
+		if ( preg_match_all( '/<(blockquote|q)\b[^>]*>(.*?)<\/\1\s*>/is', $html, $elements ) ) {
+			foreach ( $elements[2] as $inner ) {
+				$inner = (string) preg_replace( '/<cite\b[^>]*>.*?<\/cite\s*>/is', ' ', (string) $inner );
+				foreach ( self::text_blocks( $inner ) as $block ) {
+					$passages[] = $block;
+				}
+			}
+		}
+
+		foreach ( self::text_blocks( $html ) as $block ) {
+			$passages = array_merge( $passages, self::double_quoted( $block ), self::single_quoted( $block ) );
+		}
+		return $passages;
+	}
+
+	/**
+	 * The body as one plain-text string per paragraph, with the quote marks
+	 * as written.
+	 *
+	 * @param string $html HTML.
+	 * @return string[]
+	 */
+	private static function text_blocks( $html ) {
+		$blocks = array();
+		$parts  = preg_split( '/<\/?(?:p|div|h[1-6]|li|ul|ol|dl|dt|dd|blockquote|figure|figcaption|table|tr|td|th|section|article|pre|hr)\b[^>]*>/i', (string) $html );
+		foreach ( is_array( $parts ) ? $parts : array() as $part ) {
+			// A blank line in plain text is a paragraph break as well.
+			$lines = preg_split( '/\R\s*\R/u', (string) $part );
+			foreach ( is_array( $lines ) ? $lines : array( (string) $part ) as $line ) {
+				$text = html_entity_decode( wp_strip_all_tags( (string) preg_replace( '/<[^>]*>/', ' ', (string) $line ) ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+				$text = trim( (string) preg_replace( '/[\s\x{00A0}\x{2009}\x{200B}]+/u', ' ', $text ) );
+				if ( '' !== $text ) {
+					$blocks[] = $text;
+				}
+			}
+		}
+		return $blocks;
+	}
+
+	/**
+	 * Passages inside double quote marks in one paragraph.
+	 *
+	 * A typeset mark says whether it opens or closes. A straight mark is read
+	 * from the characters around it. A quote that is open at the end of the
+	 * paragraph runs to the end. A closing mark with no opening mark claims
+	 * the text before it, as in a quote carried over from the paragraph
+	 * above.
+	 *
+	 * @param string $text One paragraph of plain text.
+	 * @return string[]
+	 */
+	private static function double_quoted( $text ) {
+		if ( ! preg_match_all( '/["\x{201C}\x{201D}\x{201E}\x{201F}\x{00AB}\x{00BB}]/u', $text, $marks, PREG_OFFSET_CAPTURE ) ) {
+			return array();
+		}
+		$passages = array();
+		$open     = '';
+		$start    = 0;
+		$previous = 0;
+		foreach ( $marks[0] as $mark ) {
+			$char = $mark[0];
+			$at   = (int) $mark[1];
+			$end  = $at + strlen( $char );
+			$role = self::double_mark_role( $char, $open, substr( $text, 0, $at ), substr( $text, $end ) );
+			if ( '' === $open ) {
+				if ( 'close' === $role ) {
+					$passages[] = substr( $text, $previous, $at - $previous );
+				} else {
+					$open  = $char;
+					$start = $end;
+				}
+			} else {
+				$passages[] = substr( $text, $start, $at - $start );
+				if ( 'open' === $role ) {
+					// A new quote begins before the last one closed.
+					$open  = $char;
+					$start = $end;
+				} else {
+					$open = '';
+				}
+			}
+			$previous = $end;
+		}
+		if ( '' !== $open ) {
+			$passages[] = substr( $text, $start );
+		}
+		return $passages;
+	}
+
+	/**
+	 * Whether a double quote mark opens or closes.
+	 *
+	 * @param string $char   The mark.
+	 * @param string $open   The mark that opened the current quote, or ''.
+	 * @param string $before Paragraph text before the mark.
+	 * @param string $after  Paragraph text after the mark.
+	 * @return string open, close, or either.
+	 */
+	private static function double_mark_role( $char, $open, $before, $after ) {
+		switch ( $char ) {
+			case "\xE2\x80\x9D": // Right double mark.
+				return 'close';
+			case "\xE2\x80\x9C": // Left double mark. It closes a quote opened by a low mark.
+				return "\xE2\x80\x9E" === $open ? 'close' : 'open';
+			case "\xE2\x80\x9E":
+			case "\xE2\x80\x9F":
+				return 'open';
+			case "\xC2\xAB":
+				return "\xC2\xBB" === $open ? 'close' : 'open';
+			case "\xC2\xBB":
+				return "\xC2\xAB" === $open ? 'close' : 'open';
+		}
+		// A straight mark. Read it from its neighbours.
+		$opens  = ( '' === $before || preg_match( '/[\s(\[{\x{2014}\x{2013}\-\/]$/u', $before ) ) && 1 === preg_match( '/^\S/u', $after );
+		$closes = 1 === preg_match( '/\S$/u', $before ) && ( '' === $after || preg_match( '/^[\s.,;:!?)\]}\x{2014}\x{2013}\-\x{2026}\']/u', $after ) );
+		if ( $opens && ! $closes ) {
+			return 'open';
+		}
+		if ( $closes && ! $opens ) {
+			return 'close';
+		}
+		return '' === $open ? 'open' : 'close';
+	}
+
+	/**
+	 * Passages of five or more words inside single quote marks in one
+	 * paragraph. An apostrophe inside a word never opens or closes one.
+	 *
+	 * @param string $text One paragraph of plain text.
+	 * @return string[]
+	 */
+	private static function single_quoted( $text ) {
+		$passages = array();
+
+		// Typeset marks. A decade such as '90s set with a left mark is not a quote.
+		if ( preg_match_all( '/[\x{2018}\x{201B}](?!\d\ds?\b)/u', $text, $marks, PREG_OFFSET_CAPTURE ) ) {
+			$cursor = 0;
+			foreach ( $marks[0] as $mark ) {
+				$start = (int) $mark[1] + strlen( $mark[0] );
+				if ( $start <= $cursor ) {
+					continue;
+				}
+				$rest = substr( $text, $start );
+				if ( ! preg_match_all( '/\x{2019}(?![\p{L}\p{N}])/u', $rest, $closers, PREG_OFFSET_CAPTURE ) ) {
+					// Never closed in this paragraph.
+					$passages[] = $rest;
+					break;
+				}
+				list( $length, $resume ) = self::single_passage( $rest, $closers[0] );
+				if ( $length > 0 ) {
+					$passages[] = substr( $rest, 0, $length );
+				}
+				$cursor = $start + $resume;
+			}
+		}
+
+		// Straight marks. A word that starts with an apostrophe is not a quote.
+		$opener = '/(?<![^\s(\[{\x{2014}\x{2013}"\x{201C}\-])\'(?=[\p{L}\p{N}])(?!\d\ds?\b|em\b|til\b|cause\b|n\'|twas\b|tis\b)/iu';
+		if ( preg_match_all( $opener, $text, $marks, PREG_OFFSET_CAPTURE ) ) {
+			$cursor = 0;
+			foreach ( $marks[0] as $mark ) {
+				$start = (int) $mark[1] + 1;
+				if ( $start <= $cursor ) {
+					continue;
+				}
+				$rest = substr( $text, $start );
+				if ( ! preg_match_all( '/(?<=\S)\'(?![\p{L}\p{N}])/u', $rest, $closers, PREG_OFFSET_CAPTURE ) ) {
+					continue;
+				}
+				list( $length, $resume ) = self::single_passage( $rest, $closers[0] );
+				if ( $length > 0 ) {
+					$passages[] = substr( $rest, 0, $length );
+				}
+				$cursor = $start + $resume;
+			}
+		}
+		return $passages;
+	}
+
+	/**
+	 * Read one single-quoted passage from the text after its opening mark.
+	 *
+	 * The first closing mark ends the passage. A short passage, such as a
+	 * film title, is not checked. A mark after a plural, as in "the actors'
+	 * union", may be a possessive and not the end, so a short passage that
+	 * ends there is read on to the next closing mark.
+	 *
+	 * @param string $rest    Text after the opening mark.
+	 * @param array  $closers Closing marks from preg_match_all, with offsets.
+	 * @return int[] Length of a passage of five or more words (0 for none),
+	 *               and the offset after the mark that ended the reading.
+	 */
+	private static function single_passage( $rest, array $closers ) {
+		$resume = 0;
+		foreach ( $closers as $closer ) {
+			$length = (int) $closer[1];
+			$resume = $length + strlen( $closer[0] );
+			if ( self::word_count( substr( $rest, 0, $length ) ) >= self::MIN_QUOTE_WORDS ) {
+				return array( $length, $resume );
+			}
+			$possessive = 1 === preg_match( '/[sxz]$/i', substr( $rest, 0, $length ) ) && 1 === preg_match( '/^\s+\p{L}/u', substr( $rest, $resume ) );
+			if ( ! $possessive ) {
+				break;
+			}
+		}
+		return array( 0, $resume );
+	}
+
+	private static function word_count( $text ) {
+		$words = preg_split( '/\s+/u', trim( (string) $text ), -1, PREG_SPLIT_NO_EMPTY );
+		return is_array( $words ) ? count( $words ) : 0;
+	}
+
+	/**
+	 * The form two texts are compared in: normalised, with no quote marks.
+	 * A quote inside a quote changes its marks from one outlet to the next.
+	 */
+	private static function quote_form( $text ) {
+		$text = str_replace( array( '"', "'" ), '', self::normalize_for_match( $text ) );
+		return trim( (string) preg_replace( '/\s+/u', ' ', $text ) );
 	}
 
 	private static function check_first_person( $text, array $item ) {
