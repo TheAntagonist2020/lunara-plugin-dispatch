@@ -1075,6 +1075,35 @@ class Lunara_Dispatch_Plugin {
 						'post_status' => $post_status,
                     )));
                 }
+                // 3.5.0: no model read this story. A source packet the post
+                // builder turned away (a topic match, a broken packet) decides
+                // nothing about it: the story is not marked seen, its pitch
+                // stays open, and the day's packet is still unused.
+                if ($ai_fallback_used) {
+                    $packet_reason = $topic_duplicate_count > 0
+                        ? 'it overlapped a recent Journal topic'
+                        : 'it did not pass the packet check';
+                    error_log('Lunara Film Dispatch: ' . $ai_error_message . ' The source packet was not filed because ' . $packet_reason . '; the story stays eligible.');
+                    return $this->result(false, sprintf(
+                        'The AI provider failed (%s). The source packet was not filed because %s. The source item stays eligible for the next run. %s',
+                        $ai_error_code,
+                        $packet_reason,
+                        $ai_error_message
+                    ), array_merge($context_data, array(
+                        'status'                   => 'ai_failed',
+                        'ai_fallback_used'         => false,
+                        'feed_errors'              => $errors,
+                        'skipped_duplicates'       => $skipped,
+                        'skipped_topic_duplicates' => $topic_duplicate_count,
+                        'topic_duplicate_skips'    => $topic_duplicate_skips,
+                        'skipped_quality_gate'     => $quality_gate_count,
+                        'quality_gate_skips'       => $quality_gate_skips,
+                        'retry_required'           => true,
+                        'created'                  => 0,
+                        'imported'                 => 0,
+                        'post_ids'                 => array(),
+                    )));
+                }
                 if ($topic_duplicate_count > 0) {
                     $this->record_source_radar_outcome( $items, 'topic_duplicate' );
                 $this->settle_pitches($items, 'skipped', array(), 'Overlapped a recent Journal topic.');

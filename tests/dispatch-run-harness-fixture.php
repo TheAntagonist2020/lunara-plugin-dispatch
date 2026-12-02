@@ -106,6 +106,11 @@ class Lunara_Dispatch_Control_Plane_Client {
 	public static function provider() { return 'claude'; }
 	public static function model_for_provider() { return 'claude-opus-5'; }
 	public static function post_status() { return 'draft'; }
+	// For a test that runs the real post builder: the prompts it hashes, and
+	// Foundation's ingest behind the same filter the real client calls.
+	public static function system_prompt() { return 'system prompt'; }
+	public static function user_directive_prompt() { return 'user directive'; }
+	public static function ingest_foundation_draft( array $payload ) { return apply_filters( 'lunara_journal_foundation_ingest', null, $payload ); }
 	public static function runtime_config() {
 		return self::available()
 			? array( 'protocol_version' => '1.2.2', 'enabled' => self::$enabled, 'config_version' => '9' )

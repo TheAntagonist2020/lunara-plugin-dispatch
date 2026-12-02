@@ -13,6 +13,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 // Each filed draft gets a publish-gate verdict.
 require_once __DIR__ . '/class-publish-gate.php';
+// The topic comparison leaves out the wording every source packet shares.
+require_once __DIR__ . '/class-source-packet-builder.php';
 
 class Lunara_Dispatch_Post_Builder {
 
@@ -1046,6 +1048,10 @@ class Lunara_Dispatch_Post_Builder {
 	/**
 	 * Create a comparable topic signature from title and body text.
 	 *
+	 * 3.5.0: the fixed paragraphs of a source packet are left out. They are the
+	 * same in every packet, and with them any two packets inside the window
+	 * scored as one topic, so the second story was dropped.
+	 *
 	 * @param string $title   Post title.
 	 * @param string $body    Post body HTML.
 	 * @param int    $post_id Existing post ID when available.
@@ -1053,7 +1059,7 @@ class Lunara_Dispatch_Post_Builder {
 	 */
 	private function build_topic_signature( $title, $body, $post_id = 0 ) {
 		$title = trim( wp_strip_all_tags( (string) $title ) );
-		$text  = trim( wp_strip_all_tags( (string) $body ) );
+		$text  = trim( wp_strip_all_tags( Lunara_Dispatch_Source_Packet_Builder::story_html( $body ) ) );
 
 		if ( function_exists( 'mb_substr' ) ) {
 			$text = mb_substr( $text, 0, 1600 );
