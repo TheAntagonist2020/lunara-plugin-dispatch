@@ -10,10 +10,16 @@
  * Lunara_Dispatch_Voice sits next to the composer on purpose. Dalton still
  * has to refine that voice. Until he does, lunara_journal_cadence_hold stays
  * on and nothing in this file is allowed to leave draft.
+ *
+ * 3.5.0: no scheduled run calls this file. The automatic Journal is news the
+ * model wrote from a fresh source. The composer files a draft only on a call
+ * that sets "manual", and each draft it files carries a failing publish gate.
  */
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
+
+require_once __DIR__ . '/class-publish-gate.php';
 
 final class Lunara_Dispatch_Voice {
 	/**
@@ -220,32 +226,44 @@ final class Lunara_Dispatch_Cadence {
 	}
 
 	public static function status_line() {
-		$hold = self::hold_is_on();
-		$lead = $hold
-			? 'On. The day files two or three Journal drafts across news, reviews, and the Oscars, and publication is on hold.'
-			: 'On. The publication hold is off. Drafts still wait for an editor to approve them in the Journal Desk.';
-		return $lead . ' ' . Lunara_Dispatch_Voice::release_note();
+		return 'Manual only. No scheduled run calls the local composer. A draft it files stays a draft and is never a publish candidate.';
+	}
+
+	/**
+	 * The result of a call that filed nothing.
+	 *
+	 * @param string $reason Why nothing was filed.
+	 * @return array
+	 */
+	private static function nothing_filed( $reason ) {
+		return array(
+			'planned'     => 0,
+			'created'     => 0,
+			'shortfall'   => 0,
+			'pillars'     => array(),
+			'hold'        => self::hold_is_on(),
+			'post_status' => 'draft',
+			'errors'      => array( (string) $reason ),
+			'records'     => array(),
+		);
 	}
 
 	/**
 	 * File every slot that is due and not already filled. Drafts only.
 	 *
-	 * @param array $args now, filed, plan, candidates, insert.
+	 * 3.5.0: this runs by hand only. A call without "manual", which is what a
+	 * scheduled tick makes, files nothing.
+	 *
+	 * @param array $args manual, now, filed, plan, candidates, insert.
 	 * @return array
 	 */
 	public static function fill_due_slots( $args = array() ) {
 		$args = is_array( $args ) ? $args : array();
+		if ( empty( $args['manual'] ) ) {
+			return self::nothing_filed( 'The local composer is off the automatic path. It files a draft only on a manual call.' );
+		}
 		if ( empty( $args['ignore_enabled'] ) && ! self::automation_allows_filing() ) {
-			return array(
-				'planned'     => 0,
-				'created'     => 0,
-				'shortfall'   => 0,
-				'pillars'     => array(),
-				'hold'        => self::hold_is_on(),
-				'post_status' => 'draft',
-				'errors'      => array( 'Dispatch automation is paused, so the cadence filed nothing.' ),
-				'records'     => array(),
-			);
+			return self::nothing_filed( 'Dispatch automation is paused, so the cadence filed nothing.' );
 		}
 		$tz   = function_exists( 'wp_timezone' ) ? wp_timezone() : new DateTimeZone( 'UTC' );
 		$now  = ( isset( $args['now'] ) && $args['now'] instanceof DateTimeImmutable ) ? $args['now'] : new DateTimeImmutable( 'now', $tz );
@@ -384,6 +402,11 @@ final class Lunara_Dispatch_Cadence {
 			if ( ! is_wp_error( $result ) ) {
 				if ( function_exists( 'update_post_meta' ) && ! empty( $result['post_id'] ) ) {
 					update_post_meta( (int) $result['post_id'], self::META, $record );
+					// A composer draft is never a publish candidate, and the draft says so.
+					Lunara_Dispatch_Publish_Gate::store(
+						(int) $result['post_id'],
+						Lunara_Dispatch_Publish_Gate::refusal( 'The local composer wrote this draft. The model did not.', time() )
+					);
 				}
 				return $result;
 			}

@@ -14,7 +14,33 @@ Dispatch aggregates film-news sources, routes eligible items through the Lunara 
 
 ## Version
 
-Current baseline: `3.4.6`.
+Current baseline: `3.5.0`.
+
+### 3.5.0 News again: one fresh story per run, a publish gate, and loud failures
+
+The Journal stopped on 2026-11-13. The Anthropic account ran out of credit, and the run filed a source packet instead of an entry. Four days later Journal Foundation went inactive, and every run after that stopped at the Foundation check. Nothing said so. This release ships with Journal Foundation 1.6.0, Core 0.9.0 and theme 3.2.165.
+
+Dispatch still never publishes. It files drafts and records a verdict on each. Journal Foundation decides.
+
+- **No field plugin.** Dispatch calls no ACF function and hooks no `acf/*` action. The source-image repair reads stored sources from post meta: through `Lunara_Journal_Fields::get()` when Journal Foundation offers it, else from the two shapes the entries carry (a plain list, or a row count with one meta key per cell). Nothing is migrated. The ingest payload sends the field map as `fields`. `acf` is the same map for one release.
+- **Publish gate.** Each filed draft gets post meta `_lunara_dispatch_publish_gate`: `passed`, `checks` (name => `ok`, `note`), `checked_at` (GMT, ISO 8601), `dispatch_version`. The checks: written by the model, the full source story was read, the source has an https URL and a publication name, the source is within 36 hours, 150 to 700 words in at least 3 paragraphs, the voice revision left no banned phrase, every quoted passage of five or more words is in the source, no viewing claim ("I watched", "I saw", "I was there", "at the screening") unless the editor's angle supplies it, and the body links the source. The image state is a note on the verdict. It never fails the gate. A source packet and a local-composer draft carry a failing verdict. Class: `includes/class-publish-gate.php`.
+- **Source credit.** The body ends with one paragraph, `Source: <a href="{url}" rel="noopener noreferrer">{publication}</a>`, built from the selected source item. A body that already links that URL gets no second credit. Journal Foundation's ingest sanitizer keeps the anchor and its `rel`.
+- **One story per model call.** A run sends the highest-priority fresh item, so the 18,000-character input cut never splits an item. The other items wait for the next run.
+- **36 hours.** The feed reader drops a story older than 36 hours before it scrapes the article for an image. A story with no date stays, and the gate holds it.
+- **Daily limit.** A scheduled run counts today's Journal posts that carry `_lunara_dispatch_run_id`, in any status. At 4 it stops before it fetches a feed. Filter: `lunara_dispatch_daily_draft_limit` (0 switches the limit off). A manual run is counted and not stopped.
+- **Feed cache.** A Dispatch feed read keeps a feed for 30 minutes instead of the WordPress default of 12 hours. The filter is on for that one read only.
+- **No stories spent on packets.** A rejected key, an empty account or a missing key files nothing, does not mark the story seen, and stays on record in option `lunara_dispatch_ai_failure` (code, time, count) until a model call works. A passing failure (rate limit, timeout) may leave one source packet per site-local day.
+- **Loud failures.** One list of problems feeds an admin notice for users who can `manage_options`, a Site Health test, and one email per site-local day to the admin address (filter `lunara_dispatch_alert_email`, return `false` to switch it off). The problems: Journal Foundation absent or incompatible, an open key or billing failure, three runs in a row with no draft, no run report for twice the schedule interval, a run that started and never finished. Class: `includes/class-health.php`.
+- **Pulse.** Dispatch adds `dispatch` to Journal Foundation's `lunara_journal_pulse` filter: `version`, `enabled`, `last_run_at`, `last_run_status`, `last_error_code`, `drafts_today`. Codes, counts and times only.
+- **Run report.** A run writes a "started" report before the feed fetch. A process the host kills leaves that line. Each report has a `status` code and keeps the feed errors, the stale count and each draft's gate verdict. The settings screen prints them. The history keeps 60 runs. A run in which every enabled feed failed no longer reads as healthy.
+- **Local composer off the automatic path.** A run no longer calls `Lunara_Dispatch_Cadence::fill_due_slots()`, and that method files nothing unless the call sets `manual`. The automatic Journal is news the model wrote from a fresh source.
+- **Schedule.** Hooks: `lunara_dispatch_scheduled` (the run; the interval follows the Control Plane: `daily`, `lunara_twice_daily`, `lunara_every_4_hours` or `lunara_every_2_hours`), `lunara_dispatch_manual_requested` (one manual run, queued a second ahead), `lunara_dispatch_health_check` (`twicedaily`; the stale-run check and the day's email). A missing event comes back on the next load. In admin or cron context a run event with the wrong interval is corrected. Option `lunara_dispatch_schedule_set_at` records when Dispatch last created the run event.
+
+Two to three entries a day need the Control Plane schedule at every 4 hours or faster. A daily schedule files one draft a day.
+
+Not in this release: the prompt contract with the Control Plane (section, topics and people for each entry) and the run timing (image scrape per feed item, model timeout).
+
+Contracts: `tests/dispatch-publish-gate-runtime.php`, `tests/dispatch-run-guard-runtime.php`, `tests/dispatch-ai-fallback-runtime.php`, `tests/dispatch-health-runtime.php`, `tests/dispatch-feed-freshness-runtime.php`, `tests/dispatch-source-items-runtime.php`.
 
 ### 3.4.6 One entry is one draft; a quiet Journal explains itself
 

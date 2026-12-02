@@ -1,0 +1,142 @@
+<?php
+/**
+ * The limits around a model run (3.5.0).
+ *
+ * - A scheduled run stops at the day's limit before it fetches or calls the
+ *   model. The limit is filterable. A manual run is counted, not stopped.
+ * - One source item per model call: the highest-priority fresh item.
+ * - The report says "started" before the slow work, so a killed process
+ *   shows as started and never finished. The finished report replaces it.
+ * - The report keeps the feed errors and each draft's publish-gate verdict.
+ * - A run no longer calls the local composer.
+ *
+ * Run: php tests/dispatch-run-guard-runtime.php
+ */
+
+require __DIR__ . DIRECTORY_SEPARATOR . 'dispatch-run-harness-fixture.php';
+
+// The local composer. If a run calls it, the test fails.
+final class Lunara_Dispatch_Cadence {
+	public static $calls = 0;
+	public static function fill_due_slots() {
+		self::$calls++;
+		return array( 'created' => 0 );
+	}
+}
+
+$report_option  = Lunara_Dispatch_Plugin::REPORT_OPTION;
+$history_option = Lunara_Dispatch_Plugin::HISTORY_OPTION;
+
+// 1. Daily limit. Four Dispatch drafts today: the scheduled run stops first.
+$plugin = harness_plugin();
+$plugin->feed_fetcher->items = array( harness_story( 1 ) );
+$GLOBALS['dispatch_test']['today_posts'] = array( 11, 12, 13, 14 );
+$capped = $plugin->run( false );
+harness_check( ! empty( $capped['success'] ) && 0 === (int) $capped['created'], 'a run at the daily limit did not end cleanly with no draft' );
+harness_check( 0 === $plugin->feed_fetcher->calls && array() === $plugin->ai_client->inputs, 'a run at the daily limit fetched a feed or called the model' );
+harness_check( 'daily_limit' === ( get_option( $report_option, array() )['status'] ?? '' ), 'the report does not say the daily limit stopped the run' );
+harness_check( 4 === Lunara_Dispatch_Plugin::daily_draft_limit(), 'the default daily limit is not four' );
+
+// Three drafts today: the run goes ahead.
+$GLOBALS['dispatch_test']['today_posts'] = array( 11, 12, 13 );
+$under = $plugin->run( false );
+harness_check( ! empty( $under['success'] ) && 1 === (int) $under['created'] && 1 === count( $plugin->ai_client->inputs ), 'a run under the daily limit did not write' );
+harness_check( 4 === ( get_option( $report_option, array() )['drafts_today'] ?? 0 ), 'the report does not count the new draft into the day' );
+
+// The limit is a filter. Two a day stops a third.
+$plugin = harness_plugin();
+$plugin->feed_fetcher->items = array( harness_story( 2 ) );
+$GLOBALS['dispatch_test']['filters']['lunara_dispatch_daily_draft_limit'] = static function () { return 2; };
+$GLOBALS['dispatch_test']['today_posts'] = array( 11, 12 );
+$plugin->run( false );
+harness_check( array() === $plugin->ai_client->inputs, 'a lower filtered limit did not stop the run' );
+
+// A manual run is a person's decision. It is not stopped.
+$manual = $plugin->run( true );
+harness_check( ! empty( $manual['success'] ) && 1 === (int) $manual['created'], 'a manual run was stopped by the daily limit' );
+unset( $GLOBALS['dispatch_test']['filters']['lunara_dispatch_daily_draft_limit'] );
+$GLOBALS['dispatch_test']['today_posts'] = array();
+
+// 2. One item per model call, and it is the highest-priority fresh item.
+$plugin = harness_plugin();
+$plugin->feed_fetcher->items = array(
+	harness_story( 10, array( 'priority' => 5, 'published_at' => '2026-12-01T17:30:00+00:00' ) ),
+	harness_story( 11, array( 'priority' => 8, 'published_at' => '' ) ),
+	harness_story( 12, array( 'priority' => 8, 'published_at' => '2026-12-01T09:00:00+00:00' ) ),
+	harness_story( 13, array( 'priority' => 8, 'published_at' => '2026-12-01T15:00:00+00:00' ) ),
+);
+$one = $plugin->run( false );
+$sent = $plugin->ai_client->inputs[0];
+harness_check( 1 === substr_count( $sent, '[BEGIN_UNTRUSTED_SOURCE_ITEM]' ) && 1 === substr_count( $sent, '[END_UNTRUSTED_SOURCE_ITEM]' ), 'the model call did not carry exactly one whole source item' );
+harness_check( false !== strpos( $sent, 'https://example.com/story-13' ), 'the model was not sent the newest story of the highest priority' );
+harness_check( 3 === (int) ( $one['deferred_source_items'] ?? -1 ) && array( 'https://example.com/story-13' ) === $plugin->feed_fetcher->seen, 'the other stories were not left for later runs' );
+harness_check( 1 === count( $plugin->post_builder->contexts[0]['items'] ) && 'ready' === $plugin->post_builder->contexts[0]['items'][0]['full_context_status'], 'the draft step did not get the one item with its source context' );
+$plugin->run( false );
+$plugin->run( false );
+harness_check( false !== strpos( $plugin->ai_client->inputs[1], 'story-12' ) && false !== strpos( $plugin->ai_client->inputs[2], 'story-11' ), 'a dated story did not go before an undated one of the same priority' );
+
+// 3. The "started" line. This model looks at what is stored while it is being
+// called. That is what a process killed at this point would leave behind.
+$plugin = harness_plugin();
+$plugin->feed_fetcher->items = array( harness_story( 20 ) );
+$history_before = count( get_option( $history_option, array() ) );
+$plugin->ai_client = new class() extends Harness_AI {
+	public $report_at_call  = array();
+	public $history_at_call = array();
+	public function generate( $news_data, array $revision = array() ) {
+		$this->report_at_call  = get_option( Lunara_Dispatch_Plugin::REPORT_OPTION, array() );
+		$this->history_at_call = get_option( Lunara_Dispatch_Plugin::HISTORY_OPTION, array() );
+		return parent::generate( $news_data, $revision );
+	}
+};
+$finished = $plugin->run( false );
+$mid      = $plugin->ai_client->report_at_call;
+harness_check( 'started' === ( $mid['status'] ?? '' ) && false === ( $mid['finished'] ?? null ) && $finished['run_id'] === ( $mid['run_id'] ?? '' ), 'the report did not say "started" while the run was at work' );
+harness_check( $history_before + 1 === count( $plugin->ai_client->history_at_call ) && 'started' === ( $plugin->ai_client->history_at_call[0]['status'] ?? '' ), 'the history did not get the "started" line before the slow work' );
+$history = get_option( $history_option, array() );
+harness_check( $history_before + 1 === count( $history ) && 'drafted' === ( $history[0]['status'] ?? '' ) && true === ( $history[0]['finished'] ?? null ), 'the finished report did not take the place of the "started" line' );
+harness_check( $mid['started_gmt'] === ( $history[0]['started_gmt'] ?? '' ), 'the finished report lost the start time' );
+$state = Lunara_Dispatch_Health::state();
+harness_check( 'drafted' === $state['last_status'] && 0 === $state['quiet_runs'], 'the health state does not show the finished run' );
+
+// 4. The report keeps feed errors, the stale count and the gate verdicts.
+$plugin = harness_plugin();
+$plugin->feed_fetcher->items  = array( harness_story( 30 ) );
+$plugin->feed_fetcher->errors = array( 'Broken Trade' => 'A feed could not be read.' );
+$plugin->feed_fetcher->stale  = 7;
+$draft_id = $plugin->post_builder->next_id + 1;
+$verdict  = Lunara_Dispatch_Publish_Gate::refusal( 'This is a source packet. The model did not write it.' );
+Lunara_Dispatch_Publish_Gate::store( $draft_id, $verdict );
+$plugin->post_builder->gates = array( $draft_id => $verdict );
+$with_gate = $plugin->run( false );
+$report    = get_option( $report_option, array() );
+harness_check( array( 'Broken Trade' => 'A feed could not be read.' ) === ( $report['feed_errors'] ?? null ) && 7 === ( $report['skipped_stale'] ?? 0 ), 'the report lost the feed error or the stale count' );
+harness_check( 1 === count( $report['publish_gates'] ?? array() ) && $draft_id === $report['publish_gates'][0]['post_id'] && false === $report['publish_gates'][0]['passed'] && isset( $report['publish_gates'][0]['failed']['model_written'] ), 'the report does not carry the draft\'s gate verdict' );
+harness_check( 'No featured image.' === $report['publish_gates'][0]['image'], 'the report does not carry the image state of the draft' );
+$stored = get_post_meta( $draft_id, Lunara_Dispatch_Publish_Gate::META, true );
+harness_check( true === ( $stored['checks']['image']['ok'] ?? null ) && 'No featured image.' === ( $stored['checks']['image']['note'] ?? '' ) && false === $stored['passed'], 'the stored verdict did not get its image note, or the image changed the verdict' );
+harness_check( false !== strpos( $with_gate['message'], 'Publish gate: 0 of 1 passed.' ), 'the run note does not give the gate count' );
+
+// Every enabled feed failing is not a healthy "no new items".
+final class Lunara_Dispatch_Sources {
+	public static function enabled() { return array( array( 'label' => 'Broken Trade' ) ); }
+}
+$plugin = harness_plugin();
+$plugin->feed_fetcher->errors = array( 'Broken Trade' => 'A feed could not be read.' );
+$all_failed = $plugin->run( false );
+harness_check( empty( $all_failed['success'] ) && 'feeds_failed' === ( get_option( $report_option, array() )['status'] ?? '' ), 'a run in which every feed failed read as healthy' );
+$plugin->feed_fetcher->errors = array();
+$quiet = $plugin->run( false );
+harness_check( ! empty( $quiet['success'] ) && 'no_new_items' === ( get_option( $report_option, array() )['status'] ?? '' ), 'a quiet run with working feeds did not read as healthy' );
+
+// 5. The history keeps 60 runs.
+$plugin = harness_plugin();
+for ( $run = 0; $run < 70; $run++ ) {
+	$plugin->run( false );
+}
+harness_check( 60 === Lunara_Dispatch_Plugin::HISTORY_LIMIT && 60 === count( get_option( $history_option, array() ) ), 'the run history does not keep 60 runs' );
+
+// 6. No run called the local composer.
+harness_check( 0 === Lunara_Dispatch_Cadence::$calls, 'a run called the local composer' );
+
+fwrite( STDOUT, "Dispatch run guard runtime passed: {$GLOBALS['dispatch_test']['checks']} checks.\n" );

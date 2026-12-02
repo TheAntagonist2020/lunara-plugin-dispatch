@@ -11,6 +11,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+// Each filed draft gets a publish-gate verdict.
+require_once __DIR__ . '/class-publish-gate.php';
+
 class Lunara_Dispatch_Post_Builder {
 
 	/**
@@ -54,6 +57,13 @@ class Lunara_Dispatch_Post_Builder {
 
 	/** @var array */
 	private $last_insertion_failures = array();
+
+	/**
+	 * Publish-gate verdicts of the latest split, keyed by draft ID.
+	 *
+	 * @var array
+	 */
+	private $last_publish_gates = array();
 
 	public function get_target_post_type() {
 		return 'journal';
@@ -361,6 +371,7 @@ class Lunara_Dispatch_Post_Builder {
 		$this->last_topic_duplicate_skips  = array();
 		$this->last_quality_gate_skips     = array();
 		$this->last_insertion_failures     = array();
+		$this->last_publish_gates          = array();
 		if ( ! post_type_exists( $post_type ) ) {
 			error_log( 'Lunara Film Dispatch: Journal post type is unavailable; refusing to create fallback posts.' );
 			return $created;
@@ -431,7 +442,11 @@ class Lunara_Dispatch_Post_Builder {
 			}
 			$payload['featured_media'] = $featured;
 			if ( $source_packet_mode ) {
-				$payload['acf']['journal_dispatch_conversion_notes'] = 'The AI provider was unavailable. Dispatch preserved a deterministic source packet, provenance, and image candidate for ChatGPT or human review; this is not publishable copy.';
+				$payload = Lunara_Dispatch_Journal_Ingest_Bridge::set_field(
+					$payload,
+					'journal_dispatch_conversion_notes',
+					'The AI provider was unavailable. Dispatch preserved a deterministic source packet, provenance, and image candidate for ChatGPT or human review; this is not publishable copy.'
+				);
 			}
 			$ingest  = Lunara_Dispatch_Journal_Ingest_Bridge::ingest_payload( $payload, $author, $run_context );
 			$new_id  = is_wp_error( $ingest ) ? $ingest : (int) $ingest['post_id'];
@@ -471,6 +486,18 @@ class Lunara_Dispatch_Post_Builder {
 			update_post_meta( $new_id, '_lunara_dispatch_source_urls', array_slice( $source_urls, 0, 3 ) );
 			update_post_meta( $new_id, '_lunara_dispatch_prompt_hash', hash( 'sha256', Lunara_Dispatch_Prompts::system_prompt() . "\n" . Lunara_Dispatch_Prompts::user_directive_prompt() ) );
 
+			// 3.5.0: record whether this draft could be published unread. The
+			// verdict is advice for Journal Foundation. Dispatch never publishes.
+			$verdict = Lunara_Dispatch_Publish_Gate::evaluate(
+				array(
+					'body'    => $this->stored_body( $new_id, (string) $payload['content'] ),
+					'item'    => $this->selected_run_item( $payload, $run_context ),
+					'context' => $run_context,
+				)
+			);
+			Lunara_Dispatch_Publish_Gate::store( $new_id, $verdict );
+			$this->last_publish_gates[ (int) $new_id ] = $verdict;
+
 			$signature['post_id'] = (int) $new_id;
 			$run_signatures[]     = $signature;
 			if ( ! in_array( (int) $new_id, $created, true ) ) {
@@ -479,6 +506,47 @@ class Lunara_Dispatch_Post_Builder {
 		}
 
 		return $created;
+	}
+
+	/**
+	 * The body Journal Foundation stored, which is the body a reader would
+	 * get. The handed-over body stands in when the draft cannot be read back.
+	 *
+	 * @param int    $post_id  Draft ID.
+	 * @param string $fallback Body Dispatch handed over.
+	 * @return string
+	 */
+	private function stored_body( $post_id, $fallback ) {
+		$post = get_post( (int) $post_id );
+		if ( is_object( $post ) && isset( $post->post_content ) && '' !== trim( (string) $post->post_content ) ) {
+			return (string) $post->post_content;
+		}
+		return (string) $fallback;
+	}
+
+	/**
+	 * The run's source item behind a payload: the one whose URL the payload
+	 * carries as its canonical source.
+	 *
+	 * @param array $payload     Ingest payload.
+	 * @param array $run_context Run context with the source items.
+	 * @return array Empty when the payload has no source from this run.
+	 */
+	private function selected_run_item( array $payload, array $run_context ) {
+		$url = isset( $payload['source_items'][0]['source_url'] ) ? (string) $payload['source_items'][0]['source_url'] : '';
+		if ( '' === $url || empty( $run_context['items'] ) || ! is_array( $run_context['items'] ) ) {
+			return array();
+		}
+		foreach ( $run_context['items'] as $item ) {
+			if ( is_array( $item ) && ! empty( $item['url'] ) && esc_url_raw( (string) $item['url'] ) === $url ) {
+				return $item;
+			}
+		}
+		return array();
+	}
+
+	public function get_last_publish_gates() {
+		return $this->last_publish_gates;
 	}
 
 	/**

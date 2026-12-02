@@ -12,6 +12,10 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+// The screen prints what the health checks and the publish gate recorded.
+require_once __DIR__ . '/class-publish-gate.php';
+require_once __DIR__ . '/class-health.php';
+
 class Lunara_Dispatch_Admin {
 
     /** @var Lunara_Dispatch_Plugin */
@@ -122,9 +126,12 @@ class Lunara_Dispatch_Admin {
                 continue;
             }
             $timestamp = isset($report['timestamp_gmt']) ? (string) $report['timestamp_gmt'] : '';
+            // 3.5.0: a run that wrote "started" and nothing after it was killed or is still running.
+            $started_only = isset($report['status']) && 'started' === $report['status'];
             $rows[] = array(
                 'when'    => '' !== $timestamp ? get_date_from_gmt($timestamp, 'M j, g:i a') : 'time not recorded',
                 'ok'      => !empty($report['success']),
+                'label'   => $started_only ? 'Started, no finish recorded' : (!empty($report['success']) ? 'Completed' : 'Needs attention'),
                 'created' => isset($report['created']) ? (int) $report['created'] : 0,
                 'message' => isset($report['message']) && '' !== (string) $report['message'] ? (string) $report['message'] : 'No run message recorded.',
             );
@@ -135,20 +142,36 @@ class Lunara_Dispatch_Admin {
     /**
      * How many of the newest runs in a row wrote no draft. A "Completed" run
      * that writes nothing is not a fault by itself; several in a row is the
-     * sign that the Journal has gone quiet.
+     * sign that the Journal has gone quiet. 3.5.0: the count is the one the
+     * admin notice and the Site Health test use, so the three always agree.
+     * A run that was told not to write (daily limit, switched off, pitch
+     * mode) is passed over.
      *
      * @param array $history Reports, newest first.
      * @return int
      */
     public static function runs_since_last_draft($history) {
-        $count = 0;
-        foreach (is_array($history) ? $history : array() as $report) {
-            if (is_array($report) && !empty($report['created'])) {
-                break;
-            }
-            $count++;
+        return Lunara_Dispatch_Health::quiet_runs($history);
+    }
+
+    /**
+     * The state line for the newest report.
+     *
+     * @param array $report Newest run report.
+     * @param int   $now    Unix time.
+     * @return string
+     */
+    public static function run_state_label($report, $now) {
+        if (!is_array($report) || !isset($report['success'])) {
+            return 'Unknown';
         }
-        return $count;
+        if (isset($report['status']) && 'started' === $report['status']) {
+            $started = isset($report['timestamp_gmt']) ? (int) strtotime((string) $report['timestamp_gmt'] . ' UTC') : 0;
+            return ($started > 0 && (int) $now - $started > Lunara_Dispatch_Health::UNFINISHED_AFTER)
+                ? 'Started, never finished'
+                : 'Running';
+        }
+        return !empty($report['success']) ? 'Healthy' : 'Needs attention';
     }
 
     /**
@@ -340,8 +363,21 @@ class Lunara_Dispatch_Admin {
         $next_run_ts  = wp_next_scheduled(Lunara_Dispatch_Plugin::CRON_HOOK);
         $next_run     = $next_run_ts ? wp_date('F j, Y g:i a', $next_run_ts) : 'Not scheduled';
         $last_run     = !empty($last_report['timestamp_gmt']) ? get_date_from_gmt($last_report['timestamp_gmt'], 'F j, Y g:i a') : 'No completed runs recorded yet';
-        $last_state   = isset($last_report['success']) ? (!empty($last_report['success']) ? 'Healthy' : 'Needs attention') : 'Unknown';
+        $health_now   = Lunara_Dispatch_Publish_Gate::now();
+        $last_state   = self::run_state_label($last_report, $health_now);
         $last_message = !empty($last_report['message']) ? $last_report['message'] : 'No run message recorded yet.';
+        // 3.5.0: what the run report and the health checks recorded.
+        $health_problems  = Lunara_Dispatch_Health::problems($health_now);
+        $ai_failure       = Lunara_Dispatch_Health::ai_failure();
+        $last_feed_errors = isset($last_report['feed_errors']) && is_array($last_report['feed_errors']) ? $last_report['feed_errors'] : array();
+        $last_gates       = isset($last_report['publish_gates']) && is_array($last_report['publish_gates']) ? $last_report['publish_gates'] : array();
+        $last_stale       = isset($last_report['skipped_stale']) ? (int) $last_report['skipped_stale'] : 0;
+        $daily_limit      = Lunara_Dispatch_Plugin::daily_draft_limit();
+        $drafts_today     = method_exists($this->plugin, 'count_drafts_today') ? (int) $this->plugin->count_drafts_today($health_now) : 0;
+        $run_event        = function_exists('wp_get_scheduled_event') ? wp_get_scheduled_event(Lunara_Dispatch_Plugin::CRON_HOOK) : false;
+        $run_recurrence   = ($run_event && !empty($run_event->schedule)) ? (string) $run_event->schedule : 'none';
+        $check_event_ts   = wp_next_scheduled(Lunara_Dispatch_Health::CHECK_HOOK);
+        $schedule_set_at  = (int) get_option(Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, 0);
         // 3.4.6: the stored run history, so a quiet Journal can be explained from this screen.
         $run_history_raw = method_exists($this->plugin, 'get_run_history') ? $this->plugin->get_run_history() : array();
         $run_history     = self::summarize_run_history($run_history_raw);
@@ -382,6 +418,7 @@ class Lunara_Dispatch_Admin {
         <div style="background-color: #0a1520; color: #ffffff; padding: 20px; font-family: Georgia, serif; line-height: 1.7;">
             <h1 style="color: #c9a961; font-family: 'Trebuchet MS', sans-serif; text-transform: uppercase;">Lunara Film Dispatch Automation</h1>
             <p style="color:#cccccc;">Multi-source film-news aggregation, written in the Lunara Film Journal voice. Each Journal story becomes its own <?php echo esc_html($status_label); ?> post with that exact source story's lead image set as featured when the page exposes one.</p>
+            <p style="color:#cccccc;">The automatic Journal is news written by the model from fresh sources. Each scheduled run takes one source story no older than 36 hours and files one draft with a linked source credit. Dispatch never publishes. Journal Foundation reads the publish gate on each draft and decides.</p>
             <?php if ($foundation_ready) : ?>
                 <div style="margin:16px 0 22px; padding:14px 18px; border:1px solid rgba(201,169,97,.35); background:rgba(201,169,97,.08); color:#ffffff;">
                     <strong>Managed by Journal Control Plane.</strong> Workflow settings have one authoritative home. Dispatch keeps provider keys, diagnostics, manual runs, and the visual queue here. <a style="color:#c9a961;" href="<?php echo esc_url(admin_url('edit.php?post_type=journal&page=lunara-journal-control-plane')); ?>">Open Journal Control Plane</a>.
@@ -398,13 +435,50 @@ class Lunara_Dispatch_Admin {
             <div style="margin:20px 0 28px; padding:18px 20px; border:1px solid rgba(201,169,97,.22); background:linear-gradient(180deg, rgba(255,255,255,.03), rgba(255,255,255,.01));">
                 <h2 style="color:#c9a961; font-family:'Trebuchet MS',sans-serif; text-transform:uppercase; margin:0 0 10px;">Automation Health</h2>
                 <p style="margin:0 0 8px; color:#ffffff;"><strong>Status:</strong> <?php echo esc_html($last_state); ?></p>
+                <?php if (!empty($health_problems)) : ?>
+                    <ul style="margin:0 0 10px 18px; color:#ffb4a8;">
+                        <?php foreach ($health_problems as $health_problem) : ?>
+                            <li><?php echo esc_html((string) $health_problem['message']); ?></li>
+                        <?php endforeach; ?>
+                    </ul>
+                <?php endif; ?>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Next scheduled run:</strong> <?php echo esc_html($next_run); ?></p>
-                <p style="margin:0 0 8px; color:#cccccc;"><strong>Last completed run:</strong> <?php echo esc_html($last_run); ?></p>
+                <p style="margin:0 0 8px; color:#cccccc;"><strong>Schedule:</strong> hook <code style="color:#c9a961;"><?php echo esc_html(Lunara_Dispatch_Plugin::CRON_HOOK); ?></code>, interval <code style="color:#c9a961;"><?php echo esc_html($run_recurrence); ?></code>; health check <code style="color:#c9a961;"><?php echo esc_html(Lunara_Dispatch_Health::CHECK_HOOK); ?></code> <?php echo esc_html($check_event_ts ? 'twice a day' : 'not scheduled'); ?>.<?php if ($schedule_set_at > 0) : ?> Dispatch last created its run schedule on <?php echo esc_html(wp_date('F j, Y g:i a', $schedule_set_at)); ?>.<?php endif; ?></p>
+                <p style="margin:0 0 8px; color:#cccccc;"><strong>Last run report:</strong> <?php echo esc_html($last_run); ?></p>
+                <p style="margin:0 0 8px; color:<?php echo ($daily_limit > 0 && $drafts_today >= $daily_limit) ? '#ffb4a8' : '#cccccc'; ?>;"><strong>Drafts filed today:</strong> <?php echo esc_html((string) $drafts_today); ?><?php echo esc_html($daily_limit > 0 ? ' of ' . $daily_limit . '. A scheduled run stops at the limit before it calls the model.' : '. No daily limit is set.'); ?></p>
+                <p style="margin:0 0 8px; color:<?php echo empty($ai_failure) ? '#cccccc' : '#ffb4a8'; ?>;"><strong>AI provider failure on record:</strong> <?php echo esc_html(empty($ai_failure) ? 'None.' : sprintf('%s, last seen %s GMT, %d run(s) in a row. No draft and no source packet is filed until a model call works.', $ai_failure['code'], str_replace(array('T', '+00:00'), array(' ', ''), $ai_failure['at']), $ai_failure['count'])); ?></p>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Active sources:</strong> <?php echo esc_html((string) count($enabled_sources)); ?> enabled sources<?php if (!$foundation_ready && !empty($enabled_sources)) : ?> — <?php echo esc_html(implode(', ', array_map(function ($src) { return (string) ($src['label'] ?? 'Source'); }, $enabled_sources))); ?><?php endif; ?>.</p>
                 <p style="margin:0 0 8px; color:<?php echo $foundation_ready ? '#cccccc' : '#ffb4a8'; ?>;"><strong>Journal Foundation dependency:</strong> <?php echo esc_html($foundation_ready ? 'Ready' : 'Required plugin missing or protocol-incompatible; draft creation is stopped'); ?></p>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Live post behavior:</strong> New Journal entries are forcibly created as <code style="color:#c9a961;">draft</code> through the Control Plane.</p>
+                <p style="margin:0 0 8px; color:<?php echo empty($last_feed_errors) ? '#cccccc' : '#ffb4a8'; ?>;"><strong>Last feed errors:</strong> <?php echo esc_html(empty($last_feed_errors) ? 'None.' : (string) count($last_feed_errors)); ?></p>
+                <?php if (!empty($last_feed_errors)) : ?>
+                    <ul style="margin:0 0 10px 18px; color:#cccccc;">
+                        <?php foreach (array_slice($last_feed_errors, 0, 12, true) as $feed_label => $feed_error) : ?>
+                            <li><strong><?php echo esc_html((string) $feed_label); ?>:</strong> <?php echo esc_html(is_scalar($feed_error) ? (string) $feed_error : 'error'); ?></li>
+                        <?php endforeach; ?>
+                    </ul>
+                <?php endif; ?>
+                <p style="margin:0 0 8px; color:#cccccc;"><strong>Stories older than 36 hours dropped in the last run:</strong> <?php echo esc_html((string) $last_stale); ?></p>
+                <p style="margin:0 0 8px; color:#cccccc;"><strong>Last publish gate:</strong> <?php echo esc_html(empty($last_gates) ? 'No draft was checked in the last run.' : sprintf('%d draft(s) checked.', count($last_gates))); ?></p>
+                <?php if (!empty($last_gates)) : ?>
+                    <ul style="margin:0 0 10px 18px; color:#cccccc;">
+                        <?php foreach (array_slice($last_gates, 0, 6) as $gate_row) : ?>
+                            <?php if (!is_array($gate_row)) { continue; } ?>
+                            <li>
+                                <strong>Draft <?php echo esc_html((string) (int) ($gate_row['post_id'] ?? 0)); ?>:</strong>
+                                <?php echo esc_html(!empty($gate_row['passed']) ? 'passed.' : 'held.'); ?>
+                                <?php if (!empty($gate_row['failed']) && is_array($gate_row['failed'])) : ?>
+                                    <?php foreach ($gate_row['failed'] as $gate_check => $gate_note) : ?>
+                                        <?php echo esc_html((string) $gate_check . ': ' . (string) $gate_note); ?>
+                                    <?php endforeach; ?>
+                                <?php endif; ?>
+                                <?php echo esc_html((string) ($gate_row['image'] ?? '')); ?>
+                            </li>
+                        <?php endforeach; ?>
+                    </ul>
+                <?php endif; ?>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Pitch mode:</strong> <?php echo $pitch_mode_on ? 'On. Runs file pitches in the Hub and write only approved pitches.' : 'Off. Runs write Journal drafts from the feeds directly.'; ?></p>
-                <p style="margin:0 0 8px; color:#cccccc;"><strong>Daily cadence:</strong> <?php echo esc_html(class_exists('Lunara_Dispatch_Cadence') ? Lunara_Dispatch_Cadence::status_line() : 'Waiting for the cadence module.'); ?></p>
+                <p style="margin:0 0 8px; color:#cccccc;"><strong>Local composer:</strong> <?php echo esc_html(class_exists('Lunara_Dispatch_Cadence') ? Lunara_Dispatch_Cadence::status_line() : 'Not loaded.'); ?></p>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Last topic-overlap skips:</strong> <?php echo esc_html((string) $last_topic_skips); ?></p>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Last quality-gate skips:</strong> <?php echo esc_html((string) $last_quality_skips); ?></p>
                 <?php if (!empty($last_quality_skip_rows)) : ?>
@@ -416,7 +490,7 @@ class Lunara_Dispatch_Admin {
                 <?php endif; ?>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Source-image opt-outs:</strong> <?php echo esc_html((string) $last_image_blocked_sources); ?></p>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Last source-story image path:</strong> <?php echo esc_html((string) $last_source_items_with_image); ?> discovered / <?php echo esc_html((string) $last_item_images_sideloaded); ?> imported / <?php echo esc_html((string) $last_section_images_matched); ?> matched / <?php echo esc_html((string) $last_created_with_featured_image); ?> attached.</p>
-                <p style="margin:0 0 8px; color:#cccccc;"><strong>Last AI path:</strong> <?php echo esc_html($last_ai_fallback ? 'Source-packet fallback (no AI charge)' : $last_ai_model); ?>; estimated request cost <?php echo esc_html($last_ai_fallback ? '$0.0000' : $last_ai_cost); ?>.</p>
+                <p style="margin:0 0 8px; color:#cccccc;"><strong>Last AI path:</strong> <?php echo esc_html($last_ai_fallback ? 'Source packet (the one a passing provider failure may leave per day; no AI charge)' : $last_ai_model); ?>; estimated request cost <?php echo esc_html($last_ai_fallback ? '$0.0000' : $last_ai_cost); ?>.</p>
                 <p style="margin:0 0 8px; color:#cccccc;"><strong>Last run note:</strong> <?php echo esc_html($last_message); ?></p>
                 <p style="margin:0; color:<?php echo $runs_without_draft >= self::QUIET_RUNS_WARNING ? '#ffb4a8' : '#cccccc'; ?>;"><strong>Runs since the last new draft:</strong> <?php echo esc_html($runs_without_draft_label); ?></p>
                 <?php if (!empty($run_history)) : ?>
@@ -435,7 +509,7 @@ class Lunara_Dispatch_Admin {
                                 <?php foreach ($run_history as $history_row) : ?>
                                     <tr>
                                         <td style="padding:6px 10px 6px 0; border-bottom:1px solid rgba(255,255,255,.08); white-space:nowrap; vertical-align:top;"><?php echo esc_html($history_row['when']); ?></td>
-                                        <td style="padding:6px 10px; border-bottom:1px solid rgba(255,255,255,.08); white-space:nowrap; vertical-align:top; color:<?php echo $history_row['ok'] ? '#cccccc' : '#ffb4a8'; ?>;"><?php echo esc_html($history_row['ok'] ? 'Completed' : 'Needs attention'); ?></td>
+                                        <td style="padding:6px 10px; border-bottom:1px solid rgba(255,255,255,.08); white-space:nowrap; vertical-align:top; color:<?php echo $history_row['ok'] ? '#cccccc' : '#ffb4a8'; ?>;"><?php echo esc_html($history_row['label']); ?></td>
                                         <td style="padding:6px 10px; border-bottom:1px solid rgba(255,255,255,.08); text-align:right; vertical-align:top;"><?php echo esc_html((string) $history_row['created']); ?></td>
                                         <td style="padding:6px 0 6px 10px; border-bottom:1px solid rgba(255,255,255,.08); vertical-align:top;"><?php echo esc_html($history_row['message']); ?></td>
                                     </tr>
@@ -496,7 +570,7 @@ class Lunara_Dispatch_Admin {
                     <?php $this->row('Pitch Mode', $pitch_mode_field); ?>
                     <?php $this->row('Publication hold', $cadence_hold_field); ?>
                     <?php
-                    $this->row('Editorial Destination', '<strong style="color:#fff;">Journal drafts only</strong><p style="color:#cccccc;font-size:13px;margin:6px 0 0;">Dispatch cannot publish or target another post type. Final publication always remains a human editorial action.</p>');
+                    $this->row('Editorial Destination', '<strong style="color:#fff;">Journal drafts only</strong><p style="color:#cccccc;font-size:13px;margin:6px 0 0;">Dispatch cannot publish or target another post type. Journal Foundation decides publication.</p>');
 
                     $opts = '';
                     foreach (array('daily' => 'Daily', 'twice_daily' => 'Twice Daily (every 12h)', 'every_4_hours' => 'Every 4 Hours', 'every_2_hours' => 'Every 2 Hours') as $val => $label) {
@@ -532,7 +606,7 @@ class Lunara_Dispatch_Admin {
                     }
                     $this->row('Active Provider', '<select name="lunara_dispatch_provider" style="' . $this->input_style(300) . '">' . $opts . '</select>');
 
-                    $this->row('Max Output Tokens', '<input type="number" min="512" max="2200" name="lunara_dispatch_max_tokens" value="' . esc_attr(get_option('lunara_dispatch_max_tokens', 2200)) . '" style="' . $this->input_style(120) . '" /><p style="color:#cccccc;font-size:13px;margin:6px 0 0;">OpenAI is hard-capped at 2,200 output tokens per run. A billing or provider failure creates source-packet drafts instead of stopping the desk.</p>');
+                    $this->row('Max Output Tokens', '<input type="number" min="512" max="2200" name="lunara_dispatch_max_tokens" value="' . esc_attr(get_option('lunara_dispatch_max_tokens', 2200)) . '" style="' . $this->input_style(120) . '" /><p style="color:#cccccc;font-size:13px;margin:6px 0 0;">OpenAI is hard-capped at 2,200 output tokens per run. A rejected key, an empty account or a missing key files nothing and raises an alert. A passing provider failure may leave one source packet a day.</p>');
                     ?>
                 </table>
                 <?php endif; ?>
@@ -582,7 +656,7 @@ class Lunara_Dispatch_Admin {
             <?php endif; ?>
 
             <h2 style="color:#c9a961; font-family:'Trebuchet MS',sans-serif; text-transform:uppercase; border-bottom:1px solid #c9a961; padding-bottom:6px; margin-top:40px;">Manual Run</h2>
-            <p style="color:#cccccc;">Queues a bounded background run immediately. Dispatch creates Journal drafts only; publishing remains a manual editorial decision.</p>
+            <p style="color:#cccccc;">Queues a bounded background run immediately. A manual run is not stopped by the daily limit. Dispatch creates Journal drafts only; Journal Foundation decides publication.</p>
             <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center;">
                 <button id="lunara-dispatch-run-now" type="button" <?php disabled(!$foundation_ready); ?> style="background-color:#c9a961; color:#0a1520; font-family:'Trebuchet MS',sans-serif; text-transform:uppercase; border:none; padding:10px 20px; cursor:pointer;"><?php echo esc_html($foundation_ready ? 'Queue Run' : 'Foundation Required'); ?></button>
                 <button id="lunara-dispatch-reset-seen" type="button" style="background-color:transparent; color:#c9a961; font-family:'Trebuchet MS',sans-serif; text-transform:uppercase; border:1px solid #c9a961; padding:10px 20px; cursor:pointer;">Reset Seen Sources</button>

@@ -12,7 +12,10 @@
  * - activation schedules the run with the Control Plane's interval, before
  *   the plugin instance exists;
  * - a normal load puts a missing schedule back, once;
- * - deactivation clears it.
+ * - deactivation clears it;
+ * - 3.5.0: the health check has its own twice-daily event, Dispatch records
+ *   when it created the run schedule, and a run event that kept the wrong
+ *   interval is corrected in admin or cron context only.
  *
  * The stubs follow WordPress: wp_schedule_event() returns false for an
  * interval that the cron_schedules filter has not registered.
@@ -37,7 +40,7 @@ function dispatch_schedule_assert( $condition, $message ) {
 	}
 }
 
-$GLOBALS['t'] = array( 'filters' => array(), 'events' => array(), 'schedule' => 'every_4_hours' );
+$GLOBALS['t'] = array( 'filters' => array(), 'events' => array(), 'schedule' => 'every_4_hours', 'admin' => false );
 
 function add_filter( $hook, $callback, $priority = 10, $args = 1 ) { $GLOBALS['t']['filters'][ $hook ][] = $callback; return true; }
 function add_action( $hook, $callback, $priority = 10, $args = 1 ) { return add_filter( $hook, $callback, $priority, $args ); }
@@ -53,8 +56,19 @@ function do_action( $hook ) {
 	}
 }
 function __( $text ) { return $text; }
-function is_admin() { return false; }
-function get_option( $key, $default = false ) { return $default; }
+function is_admin() { return ! empty( $GLOBALS['t']['admin'] ); }
+function wp_get_scheduled_event( $hook ) {
+	foreach ( $GLOBALS['t']['events'] as $event ) {
+		if ( $hook === $event['hook'] ) {
+			return (object) array( 'hook' => $hook, 'timestamp' => $event['time'], 'schedule' => $event['recurrence'] );
+		}
+	}
+	return false;
+}
+/** The events of one hook. */
+function dispatch_schedule_events( $hook ) {
+	return array_values( array_filter( $GLOBALS['t']['events'], static function ( $event ) use ( $hook ) { return $hook === $event['hook']; } ) );
+}
 
 /** WordPress: core intervals plus those the cron_schedules filter adds. */
 function wp_get_schedules() {
@@ -96,9 +110,12 @@ final class Lunara_Dispatch_Sources {
 	public static function install_defaults_if_empty() {}
 }
 
+// Options (the record of when the schedule was created) use the shared store.
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'dispatch-wp-stubs-fixture.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes/class-plugin.php';
 
-$hook = Lunara_Dispatch_Plugin::CRON_HOOK;
+$hook       = Lunara_Dispatch_Plugin::CRON_HOOK;
+$check_hook = Lunara_Dispatch_Health::CHECK_HOOK;
 
 // The fixture rejects an unregistered interval, as WordPress does: this is
 // what 3.4.3's activation ran into.
@@ -108,33 +125,52 @@ dispatch_schedule_assert( false === wp_schedule_event( time(), 'lunara_every_4_h
 // instance, so only activation itself can register the intervals.
 $before = time();
 Lunara_Dispatch_Plugin::on_activate();
-$events = $GLOBALS['t']['events'];
-dispatch_schedule_assert( 1 === count( $events ) && $hook === $events[0]['hook'] && 'lunara_every_4_hours' === $events[0]['recurrence'], 'activation schedules the run every 4 hours, as the Control Plane says' );
+$events = dispatch_schedule_events( $hook );
+dispatch_schedule_assert( 1 === count( $events ) && 'lunara_every_4_hours' === $events[0]['recurrence'], 'activation schedules the run every 4 hours, as the Control Plane says' );
 dispatch_schedule_assert( $events[0]['time'] >= $before + HOUR_IN_SECONDS && $events[0]['time'] <= time() + HOUR_IN_SECONDS, 'the first run is an hour out' );
+$checks_scheduled = dispatch_schedule_events( $check_hook );
+dispatch_schedule_assert( 1 === count( $checks_scheduled ) && 'twicedaily' === $checks_scheduled[0]['recurrence'], 'activation schedules the health check twice a day' );
+$set_at = (int) get_option( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, 0 );
+dispatch_schedule_assert( $set_at >= $before && $set_at <= time(), 'Dispatch records when it created the run schedule' );
 Lunara_Dispatch_Plugin::on_activate();
-dispatch_schedule_assert( 1 === count( $GLOBALS['t']['events'] ), 'activating again does not add a second run' );
+dispatch_schedule_assert( 1 === count( dispatch_schedule_events( $hook ) ) && 1 === count( dispatch_schedule_events( $check_hook ) ), 'activating again does not add a second run or a second health check' );
 
-// Deactivation clears it.
+// Deactivation clears both.
 Lunara_Dispatch_Plugin::on_deactivate();
 dispatch_schedule_assert( false === wp_next_scheduled( $hook ), 'deactivation clears the run' );
+dispatch_schedule_assert( false === wp_next_scheduled( $check_hook ), 'deactivation clears the health check' );
 
 // A normal load with the schedule missing (the live state after 3.4.3's
 // activation): the next load puts it back, once.
 $GLOBALS['t']['filters'] = array();
+update_option( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, 0 );
 Lunara_Dispatch_Plugin::instance();
 do_action( 'wp_loaded' );
-dispatch_schedule_assert( 1 === count( $GLOBALS['t']['events'] ) && 'lunara_every_4_hours' === $GLOBALS['t']['events'][0]['recurrence'], 'a missing run comes back on the next load' );
+dispatch_schedule_assert( 1 === count( dispatch_schedule_events( $hook ) ) && 'lunara_every_4_hours' === dispatch_schedule_events( $hook )[0]['recurrence'], 'a missing run comes back on the next load' );
+dispatch_schedule_assert( 1 === count( dispatch_schedule_events( $check_hook ) ), 'a missing health check comes back on the next load' );
+dispatch_schedule_assert( (int) get_option( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, 0 ) > 0, 'a healed schedule is recorded with its time' );
 do_action( 'wp_loaded' );
-dispatch_schedule_assert( 1 === count( $GLOBALS['t']['events'] ), 'a later load leaves an existing run alone' );
+dispatch_schedule_assert( 1 === count( dispatch_schedule_events( $hook ) ) && 1 === count( dispatch_schedule_events( $check_hook ) ), 'a later load leaves existing events alone' );
 
 // The interval follows the Control Plane.
 wp_clear_scheduled_hook( $hook );
 $GLOBALS['t']['schedule'] = 'every_2_hours';
 do_action( 'wp_loaded' );
-dispatch_schedule_assert( 'lunara_every_2_hours' === $GLOBALS['t']['events'][0]['recurrence'], 'the run follows the Control Plane interval' );
+dispatch_schedule_assert( 'lunara_every_2_hours' === dispatch_schedule_events( $hook )[0]['recurrence'], 'the run follows the Control Plane interval' );
 wp_clear_scheduled_hook( $hook );
 $GLOBALS['t']['schedule'] = 'daily';
 do_action( 'wp_loaded' );
-dispatch_schedule_assert( 'daily' === $GLOBALS['t']['events'][0]['recurrence'], 'a daily Control Plane setting gives a daily run' );
+dispatch_schedule_assert( 'daily' === dispatch_schedule_events( $hook )[0]['recurrence'], 'a daily Control Plane setting gives a daily run' );
+
+// 3.5.0: an event that kept another interval (the schedule changed while
+// Dispatch was off). A visitor request leaves it; an admin request corrects it.
+$GLOBALS['t']['schedule'] = 'every_4_hours';
+do_action( 'wp_loaded' );
+dispatch_schedule_assert( 'daily' === dispatch_schedule_events( $hook )[0]['recurrence'], 'a front-end load does not touch an existing run event' );
+$GLOBALS['t']['admin'] = true;
+do_action( 'wp_loaded' );
+dispatch_schedule_assert( 1 === count( dispatch_schedule_events( $hook ) ) && 'lunara_every_4_hours' === dispatch_schedule_events( $hook )[0]['recurrence'], 'an admin load corrects a run event with the wrong interval' );
+do_action( 'wp_loaded' );
+dispatch_schedule_assert( 1 === count( dispatch_schedule_events( $hook ) ), 'a matching run event is left alone in admin' );
 
 fwrite( STDOUT, "Dispatch schedule runtime passed: {$checks} checks.\n" );

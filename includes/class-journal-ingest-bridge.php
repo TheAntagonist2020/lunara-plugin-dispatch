@@ -6,7 +6,13 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
+// The payload ends with the source credit the publish gate checks.
+require_once __DIR__ . '/class-publish-gate.php';
+
 final class Lunara_Dispatch_Journal_Ingest_Bridge {
+    /** Sub-fields of one stored source row, in the order Journal Foundation stores them. */
+    const SOURCE_ROW_KEYS = array( 'source_headline', 'source_publication', 'source_author', 'source_url', 'source_published_at', 'source_reliability', 'source_excerpt' );
+
     public static function build_payload( $title, $body, array $run_context = array(), $section_index = 0 ) {
         $title = trim( wp_strip_all_tags( (string) $title ) );
         // Foundation owns both the ingestion schema and the only draft writer.
@@ -22,6 +28,11 @@ final class Lunara_Dispatch_Journal_Ingest_Bridge {
         $seo = self::plain_excerpt( $body, 155 );
         $items = ! empty( $run_context['items'] ) && is_array( $run_context['items'] ) ? $run_context['items'] : array();
         $selected = self::select_source_items( $title, $body, $items, (int) $section_index );
+        // 3.5.0: the body ends with a linked source credit by construction.
+        // The excerpt and the deck above are taken before it is added.
+        if ( ! empty( $selected ) ) {
+            $body = Lunara_Dispatch_Publish_Gate::append_source_credit( $body, $selected[0] );
+        }
         $canonical_sources = array();
         $source_keys = array();
 
@@ -64,6 +75,23 @@ final class Lunara_Dispatch_Journal_Ingest_Bridge {
             ? array_values( array_unique( array_filter( array_map( 'sanitize_text_field', $run_context['topics'] ) ) ) )
             : array();
 
+        // Native post meta values, keyed by field name. No field plugin is involved.
+        $fields = array(
+            'journal_deck'                      => $excerpt,
+            'journal_seo_description'           => $seo,
+            'journal_source_items'              => $canonical_sources,
+            'journal_original_dispatch_copy'    => $body,
+            'journal_item_type'                 => $item_type,
+            'journal_priority'                  => 'normal',
+            'journal_status'                    => 'needs_chatgpt_review',
+            'journal_validation_status'         => 'unchecked',
+            'journal_ready_for_review'          => 0,
+            'journal_writer_source'             => 'dispatch',
+            'journal_dispatch_actor'            => 'Lunara Dispatch Automation',
+            'journal_dispatch_ingested_at'      => current_time( 'mysql' ),
+            'journal_dispatch_conversion_notes' => 'Created by Dispatch through the Journal Foundation ingest contract.',
+        );
+
         return array(
             'title'           => $title,
             'content'         => $body,
@@ -84,21 +112,9 @@ final class Lunara_Dispatch_Journal_Ingest_Bridge {
                 'people'            => self::sanitize_list( $run_context['people'] ?? array() ),
                 'studios_platforms' => self::sanitize_list( $run_context['studios_platforms'] ?? array() ),
             ),
-            'acf' => array(
-                'journal_deck'                      => $excerpt,
-                'journal_seo_description'           => $seo,
-                'journal_source_items'              => $canonical_sources,
-                'journal_original_dispatch_copy'    => $body,
-                'journal_item_type'                 => $item_type,
-                'journal_priority'                  => 'normal',
-                'journal_status'                    => 'needs_chatgpt_review',
-                'journal_validation_status'         => 'unchecked',
-                'journal_ready_for_review'          => 0,
-                'journal_writer_source'             => 'dispatch',
-                'journal_dispatch_actor'            => 'Lunara Dispatch Automation',
-                'journal_dispatch_ingested_at'      => current_time( 'mysql' ),
-                'journal_dispatch_conversion_notes' => 'Created by Dispatch through the Journal Foundation ingest contract.',
-            ),
+            'fields' => $fields,
+            // One release of overlap: Journal Foundation before 1.6.0 reads this name.
+            'acf'    => $fields,
             'provenance' => array(
                 'run_id'          => sanitize_text_field( (string) ( $run_context['run_id'] ?? '' ) ),
                 'provider'        => sanitize_key( (string) ( $run_context['provider'] ?? '' ) ),
@@ -126,6 +142,75 @@ final class Lunara_Dispatch_Journal_Ingest_Bridge {
             return new WP_Error( 'lunara_dispatch_bridge_missing', 'Dispatch cannot reach the active Journal Foundation.' );
         }
         return Lunara_Dispatch_Control_Plane_Client::ingest_foundation_draft( $payload );
+    }
+
+    /**
+     * Set one field on a payload under both names it travels by.
+     *
+     * @param array  $payload Payload from build_payload().
+     * @param string $name    Field name.
+     * @param mixed  $value   Field value.
+     * @return array
+     */
+    public static function set_field( array $payload, $name, $value ) {
+        foreach ( array( 'fields', 'acf' ) as $key ) {
+            if ( ! isset( $payload[ $key ] ) || ! is_array( $payload[ $key ] ) ) {
+                $payload[ $key ] = array();
+            }
+            $payload[ $key ][ (string) $name ] = $value;
+        }
+        return $payload;
+    }
+
+    /**
+     * The stored source rows of a Journal entry, from post meta only.
+     *
+     * Journal Foundation 1.6.0 owns the reader. Without it, Dispatch reads the
+     * two shapes the entries carry: a plain list of rows, or a row count in
+     * journal_source_items with one meta key per cell
+     * (journal_source_items_0_source_url and so on).
+     *
+     * @param int $post_id Journal entry ID.
+     * @return array[] Rows keyed by SOURCE_ROW_KEYS.
+     */
+    public static function read_source_items( $post_id ) {
+        $post_id = (int) $post_id;
+        if ( $post_id <= 0 ) {
+            return array();
+        }
+        if ( class_exists( 'Lunara_Journal_Fields' ) && is_callable( array( 'Lunara_Journal_Fields', 'get' ) ) ) {
+            $rows = Lunara_Journal_Fields::get( $post_id, 'journal_source_items' );
+            return is_array( $rows ) ? array_values( array_filter( $rows, 'is_array' ) ) : array();
+        }
+
+        $stored = get_post_meta( $post_id, 'journal_source_items', true );
+        $rows   = array();
+        if ( is_array( $stored ) ) {
+            foreach ( $stored as $row ) {
+                if ( is_array( $row ) ) {
+                    $rows[] = self::source_row( $row );
+                }
+            }
+            return $rows;
+        }
+        // The row-count shape. The count is bounded; a stray number never loops far.
+        $count = is_numeric( $stored ) ? min( 20, max( 0, (int) $stored ) ) : 0;
+        for ( $index = 0; $index < $count; $index++ ) {
+            $row = array();
+            foreach ( self::SOURCE_ROW_KEYS as $key ) {
+                $row[ $key ] = get_post_meta( $post_id, 'journal_source_items_' . $index . '_' . $key, true );
+            }
+            $rows[] = self::source_row( $row );
+        }
+        return $rows;
+    }
+
+    private static function source_row( array $row ) {
+        $clean = array();
+        foreach ( self::SOURCE_ROW_KEYS as $key ) {
+            $clean[ $key ] = isset( $row[ $key ] ) && is_scalar( $row[ $key ] ) ? (string) $row[ $key ] : '';
+        }
+        return $clean;
     }
 
     private static function select_source_items( $title, $body, array $items, $section_index ) {

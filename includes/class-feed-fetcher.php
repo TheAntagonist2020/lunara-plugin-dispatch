@@ -20,6 +20,9 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+// The 36-hour source rule lives with the publish gate.
+require_once __DIR__ . '/class-publish-gate.php';
+
 class Lunara_Dispatch_Feed_Fetcher {
 
     const SEEN_OPTION = 'lunara_dispatch_seen_sources';
@@ -27,6 +30,9 @@ class Lunara_Dispatch_Feed_Fetcher {
     const MAX_DESCRIPTION_CHARS = 1800;
     const MAX_FEED_BYTES = 2097152;
     const MAX_ARTICLE_BYTES = 1048576;
+    // 3.5.0: WordPress keeps a fetched feed for 12 hours. Dispatch runs every
+    // few hours, so its own feed reads keep a feed for 30 minutes.
+    const FEED_CACHE_SECONDS = 1800;
 
     /**
      * Aggregate enabled sources into a single deduped list of fresh items.
@@ -34,6 +40,7 @@ class Lunara_Dispatch_Feed_Fetcher {
      * @return array {
      *   @type array $items              [ ['title','url','description','image_url','image_credit','source_label','fingerprint'], ... ]
      *   @type int   $skipped_duplicates
+     *   @type int   $skipped_stale      Items older than 36 hours, dropped before any image work.
      *   @type array $errors             [ source_label => message ]
      * }
      */
@@ -47,8 +54,10 @@ class Lunara_Dispatch_Feed_Fetcher {
 
         $items   = array();
         $skipped = 0;
+        $stale   = 0;
         $errors  = array();
         $seen_in_this_run = array();
+        $now     = Lunara_Dispatch_Publish_Gate::now();
 
         foreach ($sources as $source) {
             if (count($items) >= self::MAX_ITEMS_PER_RUN) {
@@ -84,13 +93,21 @@ class Lunara_Dispatch_Feed_Fetcher {
                 }
                 $seen_in_this_run[$fp] = true;
 
+                // 3.5.0: a story older than 36 hours is not news. It is dropped
+                // here, before the article is scraped for an image. It is not
+                // marked seen; the date check is cheap on the next run.
+                $published_at = $this->extract_source_published_at($rss_item);
+                if ('stale' === Lunara_Dispatch_Publish_Gate::source_age_state($published_at, $now)) {
+                    $stale++;
+                    continue;
+                }
+
                 $image_blocked = $this->is_image_blocked_source( $source, $url );
                 $source_allows_images = !$image_blocked;
                 $image_origin = '';
                 $image_url = $source_allows_images ? $this->extract_image_url($rss_item, $url, $image_origin) : '';
                 $image_credit = $source_allows_images ? $this->extract_image_credit($rss_item) : '';
                 $image_rights = $source_allows_images ? $this->extract_image_rights($rss_item) : array();
-                $published_at = $this->extract_source_published_at($rss_item);
                 $source_author = $this->extract_source_author($rss_item);
                 $image_source_verified = $source_allows_images && $this->is_source_story_image(
                     $image_url,
@@ -129,6 +146,7 @@ class Lunara_Dispatch_Feed_Fetcher {
         return array(
             'items'              => $items,
             'skipped_duplicates' => $skipped,
+            'skipped_stale'      => $stale,
             'errors'             => $errors,
         );
     }
@@ -145,11 +163,21 @@ class Lunara_Dispatch_Feed_Fetcher {
             $args['limit_response_size'] = Lunara_Dispatch_Feed_Fetcher::MAX_FEED_BYTES;
             return $args;
         };
+        // The shorter feed cache is on for this one fetch only: added here,
+        // removed in the finally below. WordPress asks for the lifetime twice,
+        // once with the feed URL and once with a cache key, so the filter does
+        // not look at its second argument. Any other feed reader on the site
+        // keeps the WordPress default.
+        $lifetime_filter = static function () {
+            return Lunara_Dispatch_Feed_Fetcher::FEED_CACHE_SECONDS;
+        };
         add_filter('http_request_args', $args_filter, 10, 2);
+        add_filter('wp_feed_cache_transient_lifetime', $lifetime_filter, 10, 0);
         try {
             return fetch_feed($target);
         } finally {
             remove_filter('http_request_args', $args_filter, 10);
+            remove_filter('wp_feed_cache_transient_lifetime', $lifetime_filter, 10);
         }
     }
 

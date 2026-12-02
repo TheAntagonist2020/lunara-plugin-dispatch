@@ -173,6 +173,18 @@ $attention = lunara_dispatch_redacted_runtime_status();
 dispatch_site_assert( 'attention' === ( $attention['state'] ?? '' ), 'A failed last run must report generic attention without its raw error.' );
 dispatch_site_assert( false === strpos( json_encode( $attention ), 'RAW PROVIDER ERROR SECRET' ), 'Attention status must not echo the raw last-run message.' );
 
+// 3.5.0: a report that only says "started" is a run at work while it is young.
+// Twenty minutes on, it is a run the host killed.
+$finished_report = Lunara_Dispatch_Plugin::$report;
+Lunara_Dispatch_Plugin::$report = array( 'run_id' => 'SECRET-RUN-ID-123', 'status' => 'started', 'success' => false, 'timestamp_gmt' => gmdate( 'Y-m-d H:i:s', time() - 120 ), 'message' => 'RAW PROVIDER ERROR SECRET' );
+$running = lunara_dispatch_redacted_runtime_status();
+dispatch_site_assert( 'ready' === ( $running['state'] ?? '' ), 'A run that started two minutes ago must not read as a failed run.' );
+Lunara_Dispatch_Plugin::$report['timestamp_gmt'] = gmdate( 'Y-m-d H:i:s', time() - 3600 );
+$killed = lunara_dispatch_redacted_runtime_status();
+dispatch_site_assert( 'attention' === ( $killed['state'] ?? '' ) && 'Run never finished' === ( $killed['label'] ?? '' ), 'A run that started an hour ago and recorded no finish must report attention.' );
+dispatch_site_assert( array() === array_values( array_diff( array_keys( $killed ), $allowed_status_keys ) ) && false === strpos( json_encode( $killed ), 'SECRET' ), 'The unfinished-run status must stay inside the redacted vocabulary.' );
+Lunara_Dispatch_Plugin::$report = $finished_report;
+
 Lunara_Dispatch_Plugin::$report['success'] = true;
 $dispatch_next_run = false;
 $unscheduled = lunara_dispatch_redacted_runtime_status();

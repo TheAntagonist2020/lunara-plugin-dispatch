@@ -239,20 +239,32 @@ class Lunara_Dispatch_Plugin {
 	public $feed_fetcher;
 	public function __construct() { $this->feed_fetcher = new Dispatch_Admin_Feed_Fetcher(); }
 	public function ensure_services() {}
-	public function get_last_run_report() {
-		return array(
-			'timestamp_gmt' => '2026-08-29 14:15:16',
-			'success' => true,
-			'message' => 'Admin-only diagnostic note.',
-			'ai_usage' => array( 'effective_model' => 'foundation-active-model', 'estimated_cost_usd' => 0.0042 ),
-		);
-	}
+	public static $report = array(
+		'timestamp_gmt' => '2026-08-29 14:15:16',
+		'success' => true,
+		'message' => 'Admin-only diagnostic note.',
+		'ai_usage' => array( 'effective_model' => 'foundation-active-model', 'estimated_cost_usd' => 0.0042 ),
+	);
+	public function get_last_run_report() { return self::$report; }
+	public static function daily_draft_limit() { return 4; }
+	public function count_drafts_today( $now ) { unset( $now ); return 2; }
 	public static $history = array();
 	public function get_run_history() { return self::$history; }
 	public function get_status_label( $status ) { return $status; }
 	public function queue_manual_run() { return array( 'success' => true ); }
 }
 
+// 3.5.0: the screen prints the health checks, so Foundation has to look active
+// and the clock is fixed.
+class Lunara_Journal_Control_Plane {}
+$GLOBALS['dispatch_test'] = array( 'now' => strtotime( '2026-08-29 14:30:00 UTC' ) );
+function update_option( $key, $value ) {
+	global $dispatch_admin_options;
+	$dispatch_admin_options[ $key ] = $value;
+	return true;
+}
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'dispatch-wp-stubs-fixture.php';
+require_once $root . DIRECTORY_SEPARATOR . 'includes' . DIRECTORY_SEPARATOR . 'class-cadence.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes' . DIRECTORY_SEPARATOR . 'class-admin.php';
 
 $plugin = new Lunara_Dispatch_Plugin();
@@ -307,6 +319,50 @@ dispatch_admin_assert( false === strpos( $ready_html, '<script>alert(1)' ) && fa
 dispatch_admin_assert( 1 === preg_match( '/<details\b.*?<tbody>(.*?)<\/tbody>.*?<\/details>/s', $ready_html, $history_table ) && 4 === substr_count( $history_table[1], '<tr>' ), 'The recent-runs table does not hold one row per stored run.' );
 dispatch_admin_assert( isset( $history_table[1] ) && 1 === substr_count( $history_table[1], 'Needs attention' ) && 3 === substr_count( $history_table[1], 'Completed' ), 'The recent-runs table does not mark the failed run.' );
 dispatch_admin_assert( strpos( $ready_html, '</details>' ) < strpos( $ready_html, '<form method="post" action="options.php">' ), 'The run history must stay outside the settings form.' );
+
+// 3.5.0: the screen says what the automatic Journal is, and prints what the
+// last run recorded: the day's count, feed errors, stale stories and the
+// publish-gate verdict of each draft.
+dispatch_admin_assert( false !== strpos( $ready_html, 'The automatic Journal is news written by the model from fresh sources.' ), 'The screen does not say what the automatic Journal is.' );
+dispatch_admin_assert( false !== strpos( $ready_html, 'No scheduled run calls the local composer.' ), 'The screen does not say the local composer is off the automatic path.' );
+dispatch_admin_assert( 1 === preg_match( '/<strong>Drafts filed today:<\/strong>\s*2 of 4\./', $ready_html ), 'The screen does not show the day\'s draft count against the limit.' );
+dispatch_admin_assert( false !== strpos( $ready_html, '<strong>Last feed errors:</strong> None.' ) && false !== strpos( $ready_html, 'No draft was checked in the last run.' ), 'A clean run report did not read as clean.' );
+dispatch_admin_assert( false !== strpos( $ready_html, '<strong>AI provider failure on record:</strong> None.' ), 'A site with no AI failure did not say so.' );
+
+$clean_report = Lunara_Dispatch_Plugin::$report;
+Lunara_Dispatch_Plugin::$report = array_merge( $clean_report, array(
+	'feed_errors'   => array( 'Trade <b>One</b>' => 'A feed could not be read <script>x</script>' ),
+	'skipped_stale' => 5,
+	'publish_gates' => array(
+		array( 'post_id' => 91, 'passed' => false, 'failed' => array( 'first_person' => 'The body makes a viewing claim the editor did not supply: "i watched".' ), 'image' => 'No featured image.' ),
+		array( 'post_id' => 92, 'passed' => true, 'failed' => array(), 'image' => 'Featured image attached. Reuse rights are not verified.' ),
+	),
+) );
+$dispatch_admin_options['lunara_dispatch_ai_failure'] = array( 'code' => 'ai_billing_error', 'at' => '2026-08-29T13:00:00+00:00', 'first_at' => '2026-08-29T09:00:00+00:00', 'count' => 2 );
+ob_start();
+$admin->settings_page();
+$report_html = ob_get_clean();
+dispatch_admin_assert( false !== strpos( $report_html, 'Trade &lt;b&gt;One&lt;/b&gt;:</strong> A feed could not be read &lt;script&gt;x&lt;/script&gt;' ) && false === strpos( $report_html, '<script>x</script>' ), 'The last feed error is not printed, or is printed unescaped.' );
+dispatch_admin_assert( 1 === preg_match( '/Stories older than 36 hours dropped in the last run:<\/strong>\s*5</', $report_html ), 'The stale-story count is not printed.' );
+dispatch_admin_assert( 1 === preg_match( '/<strong>Draft 91:<\/strong>\s*held\.\s*first_person: The body makes a viewing claim/', $report_html ), 'A held draft is not printed with the check that held it.' );
+dispatch_admin_assert( 1 === preg_match( '/<strong>Draft 92:<\/strong>\s*passed\./', $report_html ), 'A passed draft is not printed as passed.' );
+dispatch_admin_assert( false !== strpos( $report_html, 'ai_billing_error, last seen 2026-08-29 13:00:00 GMT, 2 run(s) in a row.' ), 'The AI failure on record is not printed with its code and time.' );
+dispatch_admin_assert( false !== strpos( $report_html, 'The AI provider account has no credit.' ), 'The open problem is not listed in Automation Health.' );
+unset( $dispatch_admin_options['lunara_dispatch_ai_failure'] );
+
+// A run that wrote "started" and nothing else: running while it is young,
+// never finished once the lock time has passed.
+Lunara_Dispatch_Plugin::$report = array( 'timestamp_gmt' => '2026-08-29 14:25:00', 'status' => 'started', 'success' => false, 'message' => 'Run started. No finish is recorded yet.' );
+ob_start();
+$admin->settings_page();
+$running_html = ob_get_clean();
+dispatch_admin_assert( false !== strpos( $running_html, '<strong>Status:</strong> Running</p>' ), 'A run five minutes old that has not finished does not read as running.' );
+Lunara_Dispatch_Plugin::$report['timestamp_gmt'] = '2026-08-29 13:00:00';
+ob_start();
+$admin->settings_page();
+$killed_html = ob_get_clean();
+dispatch_admin_assert( false !== strpos( $killed_html, '<strong>Status:</strong> Started, never finished</p>' ), 'A run that started ninety minutes ago and never finished is not shown as such.' );
+Lunara_Dispatch_Plugin::$report = $clean_report;
 
 Lunara_Dispatch_Plugin::$history = array_slice( Lunara_Dispatch_Plugin::$history, 1, 2 );
 ob_start();
