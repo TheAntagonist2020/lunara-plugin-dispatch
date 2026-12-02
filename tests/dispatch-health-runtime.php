@@ -152,6 +152,27 @@ update_option( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, $now );
 harness_check( array( 'run_stale' ) === health_codes(), 'a schedule created nine hours ago with no run since did not raise the alarm' );
 $GLOBALS['dispatch_test']['now'] = $now;
 
+// The site right after an upgrade in place. The run event was already there,
+// so nothing recorded a schedule time, and no run of this version has
+// reported. The last stored report is ten days old and WP-Cron is not
+// firing. The stale-run alarm counts from that report.
+health_reset();
+$GLOBALS['dispatch_test']['events'][ Lunara_Dispatch_Plugin::CRON_HOOK ]   = $now - 9 * DAY_IN_SECONDS;
+$GLOBALS['dispatch_test']['events'][ Lunara_Dispatch_Health::CHECK_HOOK ] = $now + HOUR_IN_SECONDS;
+update_option( Lunara_Dispatch_Plugin::REPORT_OPTION, array( 'timestamp_gmt' => gmdate( 'Y-m-d H:i:s', $now - 10 * DAY_IN_SECONDS ), 'success' => true, 'created' => 1 ) );
+Lunara_Dispatch_Plugin::ensure_schedule();
+harness_check( array( 'run_stale' ) === health_codes() && false !== strpos( health_notice(), 'No run has reported for 240 hours.' ), 'a ten-day-old report on an upgraded site raised no stale-run alarm' );
+harness_check( true === Lunara_Dispatch_Health::maybe_send_alert( $now ) && 1 === count( $GLOBALS['dispatch_test']['mail'] ), 'the stale run on an upgraded site sent no alert' );
+// A report with a time that cannot be read is not trusted as a clock.
+update_option( Lunara_Dispatch_Plugin::REPORT_OPTION, array( 'timestamp_gmt' => 'not a time', 'success' => true ) );
+harness_check( array() === health_codes(), 'an unreadable report time was used as a clock' );
+// The first run of this version reports, and the alarm is over.
+$plugin = harness_plugin();
+$plugin->feed_fetcher->items = array( harness_story( 6 ) );
+$plugin->run( false );
+harness_check( array() === health_codes(), 'the first run after the upgrade did not end the stale-run alarm' );
+unset( $GLOBALS['dispatch_test']['events'][ Lunara_Dispatch_Plugin::CRON_HOOK ], $GLOBALS['dispatch_test']['events'][ Lunara_Dispatch_Health::CHECK_HOOK ] );
+
 // 6. A run that started and never finished.
 health_reset();
 Lunara_Dispatch_Health::record_started( 'run-killed', gmdate( 'Y-m-d H:i:s', $now ) );

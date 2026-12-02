@@ -3,7 +3,7 @@
  * The limits around a model run (3.5.0).
  *
  * - A scheduled run stops at the day's limit before it fetches or calls the
- *   model. The limit is filterable. A manual run is counted, not stopped.
+ *   model. The limit is filterable. A manual run stops at twice that limit.
  * - One source item per model call: the highest-priority fresh item.
  * - The run history says "started" before the slow work, so a killed process
  *   shows as started and never finished. The finished line replaces it.
@@ -73,10 +73,24 @@ $GLOBALS['dispatch_test']['today_posts'] = array( 11, 12 );
 $plugin->run( false );
 harness_check( array() === $plugin->ai_client->inputs, 'a lower filtered limit did not stop the run' );
 
-// A manual run is a person's decision. It is not stopped.
+// A manual run is a person's decision. It goes past the limit of scheduled
+// runs, and stops at twice that limit: a run queues the next manual run by
+// itself while approved pitches wait.
 $manual = $plugin->run( true );
-harness_check( ! empty( $manual['success'] ) && 1 === (int) $manual['created'], 'a manual run was stopped by the daily limit' );
-unset( $GLOBALS['dispatch_test']['filters']['lunara_dispatch_daily_draft_limit'] );
+harness_check( ! empty( $manual['success'] ) && 1 === (int) $manual['created'], 'a manual run was stopped by the daily limit of scheduled runs' );
+harness_check( 4 === Lunara_Dispatch_Plugin::manual_daily_draft_limit(), 'the manual limit is not twice the daily limit' );
+$plugin = harness_plugin();
+$plugin->feed_fetcher->items = array( harness_story( 3 ) );
+$GLOBALS['dispatch_test']['today_posts'] = array( 11, 12, 13, 14 );
+$manual_capped = $plugin->run( true );
+harness_check( 0 === (int) $manual_capped['created'] && 0 === $plugin->feed_fetcher->calls && array() === $plugin->ai_client->inputs, 'a manual run at twice the daily limit fetched a feed or called the model' );
+harness_check( 'daily_limit' === ( get_option( $report_option, array() )['status'] ?? '' ) && false !== strpos( $manual_capped['message'], 'manual runs' ), 'the report does not say the manual limit stopped the run' );
+// The manual limit has its own filter. 0 switches it off.
+$GLOBALS['dispatch_test']['filters']['lunara_dispatch_manual_daily_draft_limit'] = static function () { return 0; };
+$manual_open = $plugin->run( true );
+harness_check( 1 === (int) $manual_open['created'], 'a manual limit of 0 did not switch the manual limit off' );
+unset( $GLOBALS['dispatch_test']['filters']['lunara_dispatch_daily_draft_limit'], $GLOBALS['dispatch_test']['filters']['lunara_dispatch_manual_daily_draft_limit'] );
+harness_check( 8 === Lunara_Dispatch_Plugin::manual_daily_draft_limit(), 'the default manual limit is not eight' );
 $GLOBALS['dispatch_test']['today_posts'] = array();
 
 // 2. One item per model call, and it is the highest-priority fresh item.

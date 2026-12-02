@@ -173,4 +173,28 @@ dispatch_schedule_assert( 1 === count( dispatch_schedule_events( $hook ) ) && 'l
 do_action( 'wp_loaded' );
 dispatch_schedule_assert( 1 === count( dispatch_schedule_events( $hook ) ), 'a matching run event is left alone in admin' );
 
+// 3.5.0: an upgrade in place. The run event is already there, so nothing
+// records when it was created, and no run of this version has reported yet.
+// The first admin or cron load starts the clock of the stale-run check. A
+// visitor request writes nothing.
+foreach ( array( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, Lunara_Dispatch_Health::STATE_OPTION, Lunara_Dispatch_Plugin::REPORT_OPTION ) as $option ) {
+	delete_option( $option );
+}
+$GLOBALS['t']['admin'] = false;
+do_action( 'wp_loaded' );
+dispatch_schedule_assert( 0 === (int) get_option( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, 0 ), 'a visitor request started the stale-run clock' );
+$GLOBALS['t']['admin'] = true;
+$before = time();
+do_action( 'wp_loaded' );
+$clock = (int) get_option( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, 0 );
+dispatch_schedule_assert( $clock >= $before && $clock <= time(), 'the first admin load after an upgrade did not start the stale-run clock' );
+update_option( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, 12345 );
+do_action( 'wp_loaded' );
+dispatch_schedule_assert( 12345 === (int) get_option( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, 0 ), 'a later load moved the clock' );
+// A site whose stored run report gives the time needs no new clock.
+delete_option( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION );
+update_option( Lunara_Dispatch_Plugin::REPORT_OPTION, array( 'timestamp_gmt' => '2026-11-13 04:00:00', 'success' => false ) );
+do_action( 'wp_loaded' );
+dispatch_schedule_assert( 0 === (int) get_option( Lunara_Dispatch_Health::SCHEDULE_SET_OPTION, 0 ), 'a site with a stored run report got a second clock' );
+
 fwrite( STDOUT, "Dispatch schedule runtime passed: {$checks} checks.\n" );

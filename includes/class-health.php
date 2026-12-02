@@ -251,6 +251,11 @@ final class Lunara_Dispatch_Health {
 
 		$interval = self::schedule_interval();
 		$last     = max( $last_run, (int) get_option( self::SCHEDULE_SET_OPTION, 0 ) );
+		if ( $last <= 0 ) {
+			// A site that came up from an older version has no health state
+			// yet. Its last stored run report still says when a run last ended.
+			$last = self::last_report_time();
+		}
 		if ( $interval > 0 && $last > 0 && $now - $last > 2 * $interval ) {
 			$problems[] = array(
 				'code'    => 'run_stale',
@@ -263,6 +268,36 @@ final class Lunara_Dispatch_Health {
 		}
 
 		return $problems;
+	}
+
+	/**
+	 * When the stored run report was written, as Unix time. 0 when there is
+	 * no report or its time cannot be read.
+	 *
+	 * @return int
+	 */
+	private static function last_report_time() {
+		$report = get_option( 'lunara_dispatch_last_run_report', array() );
+		$stamp  = ( is_array( $report ) && isset( $report['timestamp_gmt'] ) && is_scalar( $report['timestamp_gmt'] ) ) ? trim( (string) $report['timestamp_gmt'] ) : '';
+		if ( 1 !== preg_match( '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/D', $stamp ) ) {
+			return 0;
+		}
+		$time = strtotime( $stamp . ' UTC' );
+		return ( false === $time || $time <= 0 ) ? 0 : (int) $time;
+	}
+
+	/**
+	 * Start the clock of the stale-run check on a site that has none: no
+	 * health state, no schedule record and no stored run report. Called on an
+	 * admin or cron load, never for a visitor.
+	 *
+	 * @return void
+	 */
+	public static function start_clock() {
+		if ( (int) get_option( self::SCHEDULE_SET_OPTION, 0 ) > 0 || '' !== self::state()['last_run_at'] || self::last_report_time() > 0 ) {
+			return;
+		}
+		update_option( self::SCHEDULE_SET_OPTION, time(), true );
 	}
 
 	private static function ai_failure_sentence( array $failure ) {

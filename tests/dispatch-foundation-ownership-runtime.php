@@ -247,6 +247,7 @@ class Lunara_Dispatch_Plugin {
 	);
 	public function get_last_run_report() { return self::$report; }
 	public static function daily_draft_limit() { return 4; }
+	public static function manual_daily_draft_limit() { return 8; }
 	public function count_drafts_today( $now ) { unset( $now ); return 2; }
 	public static $history = array();
 	public function get_run_history() { return self::$history; }

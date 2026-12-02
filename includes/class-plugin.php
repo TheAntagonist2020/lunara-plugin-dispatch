@@ -321,6 +321,12 @@ class Lunara_Dispatch_Plugin {
                 }
             }
         }
+        if (self::in_admin_or_cron()) {
+            // 3.5.0: an event that was already there when this version arrived
+            // left no record of its start. Without one the stale-run check
+            // has nothing to count from.
+            Lunara_Dispatch_Health::start_clock();
+        }
         // 3.5.0: the health check has its own event, so a lost run schedule
         // still gets reported.
         if (!wp_next_scheduled(Lunara_Dispatch_Health::CHECK_HOOK)) {
@@ -665,13 +671,17 @@ class Lunara_Dispatch_Plugin {
 
         // 3.5.0: a scheduled run stops at the day's limit before it fetches a
         // feed or calls the model. A manual run is a person's own decision
-        // and is counted, not stopped.
+        // and may go past that limit, up to a second, higher one. A run
+        // queues the next manual run by itself while approved pitches wait,
+        // so the manual path needs a ceiling of its own.
         $now = Lunara_Dispatch_Publish_Gate::now();
         $this->current_drafts_today = $this->count_drafts_today($now);
-        $daily_limit = self::daily_draft_limit();
-        if (!$force && $daily_limit > 0 && $this->current_drafts_today >= $daily_limit) {
+        $daily_limit = $force ? self::manual_daily_draft_limit() : self::daily_draft_limit();
+        if ($daily_limit > 0 && $this->current_drafts_today >= $daily_limit) {
             return $this->result(true, sprintf(
-                'Daily limit reached: %d Dispatch draft(s) were filed today and the limit is %d. This run fetched nothing and made no model call.',
+                $force
+                    ? 'Daily limit for manual runs reached: %d Dispatch draft(s) were filed today and a manual run stops at %d. This run fetched nothing and made no model call.'
+                    : 'Daily limit reached: %d Dispatch draft(s) were filed today and the limit is %d. This run fetched nothing and made no model call.',
                 $this->current_drafts_today,
                 $daily_limit
             ), array(
@@ -1289,6 +1299,17 @@ class Lunara_Dispatch_Plugin {
      */
     public static function daily_draft_limit() {
         return max(0, (int) apply_filters('lunara_dispatch_daily_draft_limit', self::DAILY_DRAFT_LIMIT));
+    }
+
+    /**
+     * Drafts of the site-local day at which a manual run stops. Twice the
+     * daily limit unless the filter says otherwise. Return 0 from the filter
+     * to switch it off. With the daily limit off this one is off as well.
+     *
+     * @return int
+     */
+    public static function manual_daily_draft_limit() {
+        return max(0, (int) apply_filters('lunara_dispatch_manual_daily_draft_limit', 2 * self::daily_draft_limit()));
     }
 
     /**

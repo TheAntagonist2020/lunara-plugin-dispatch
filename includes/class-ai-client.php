@@ -431,8 +431,11 @@ class Lunara_Dispatch_AI_Client {
         $status = (int) wp_remote_retrieve_response_code($response);
         $parsed = json_decode(wp_remote_retrieve_body($response), true);
         if ($status !== 200) {
-            $msg = $parsed['error']['message'] ?? ('HTTP ' . $status);
-            return new WP_Error('ai_api_error', $label . ' error: ' . $msg);
+            $msg = is_array($parsed) && isset($parsed['error']['message']) && is_scalar($parsed['error']['message'])
+                ? (string) $parsed['error']['message']
+                : (is_array($parsed) && isset($parsed['error']) && is_scalar($parsed['error']) ? (string) $parsed['error'] : 'HTTP ' . $status);
+            $msg = sanitize_text_field($msg);
+            return new WP_Error(self::refusal_code($status, $msg, 'ai_api_error'), $label . ' error: ' . $msg, array('status' => $status));
         }
         $html = $parsed['choices'][0]['message']['content'] ?? '';
         return trim($html) !== '' ? $html : new WP_Error('ai_empty', $label . ' returned no text.');
@@ -478,8 +481,12 @@ class Lunara_Dispatch_AI_Client {
         $status = (int) wp_remote_retrieve_response_code($response);
         $parsed = json_decode(wp_remote_retrieve_body($response), true);
         if ($status !== 200) {
-            $msg = $parsed['error']['message'] ?? ('HTTP ' . $status);
-            return new WP_Error('gemini_api_error', 'Gemini error: ' . $msg);
+            $msg = is_array($parsed) && isset($parsed['error']['message']) && is_scalar($parsed['error']['message'])
+                ? sanitize_text_field((string) $parsed['error']['message'])
+                : 'HTTP ' . $status;
+            // Google answers a bad key with 400, not 401.
+            $key_refused = 400 === $status && false !== stripos($msg, 'API key');
+            return new WP_Error($key_refused ? 'ai_auth_error' : self::refusal_code($status, $msg, 'gemini_api_error'), 'Gemini error: ' . $msg, array('status' => $status));
         }
         $html = '';
         if (!empty($parsed['candidates'][0]['content']['parts'])) {
@@ -488,6 +495,31 @@ class Lunara_Dispatch_AI_Client {
             }
         }
         return trim($html) !== '' ? $html : new WP_Error('gemini_empty', 'Gemini returned no text.');
+    }
+
+    /**
+     * The error code for a provider answer that is not a success. A rejected
+     * key and an empty account get the same codes the Claude and OpenAI
+     * clients use, so the run files no source packet and keeps the story.
+     *
+     * @param int    $status   HTTP status.
+     * @param string $message  The provider's error message.
+     * @param string $fallback Code for every other failure.
+     * @return string
+     */
+    public static function refusal_code($status, $message, $fallback) {
+        $status  = (int) $status;
+        $billing = 1 === preg_match('/\b(?:credits?|billing|payment|spending limit|insufficient (?:quota|funds|balance))\b/i', (string) $message);
+        if (402 === $status || ((403 === $status || 429 === $status) && $billing)) {
+            return 'ai_billing_error';
+        }
+        if (401 === $status || 403 === $status) {
+            return 'ai_auth_error';
+        }
+        if (429 === $status) {
+            return 'ai_rate_limit';
+        }
+        return (string) $fallback;
     }
 
     public static function secret_is_configured($provider) {
