@@ -45,6 +45,22 @@ function remove_accents( $value ) { return (string) $value; }
 function wp_kses_post( $value ) { return (string) $value; }
 function set_post_thumbnail() { return true; }
 
+// The Hub's pitch list: the approved pitches, and every settlement a run makes.
+final class Lunara_Dispatch_Pitches {
+	public static $approved = array();
+	public static $settled  = array();
+	public static function has_approved() { return ! empty( self::$approved ); }
+	public static function approved_items( $limit ) { return array_slice( self::$approved, 0, (int) $limit ); }
+	public static function enabled() { return false; }
+	public static function settle( array $items, $status ) {
+		$pitch_ids = array_column( $items, 'pitch_id' );
+		if ( ! empty( $pitch_ids ) ) {
+			self::$settled[] = array( $status, $pitch_ids );
+			self::$approved  = array();
+		}
+	}
+}
+
 require __DIR__ . DIRECTORY_SEPARATOR . 'dispatch-run-harness-fixture.php';
 require_once $harness_root . DIRECTORY_SEPARATOR . 'includes' . DIRECTORY_SEPARATOR . 'class-journal-ingest-bridge.php';
 require_once $harness_root . DIRECTORY_SEPARATOR . 'includes' . DIRECTORY_SEPARATOR . 'class-prompts.php';
@@ -121,17 +137,21 @@ $plugin->ai_client->script = array( $passing() );
 $day_four = $plugin->run( false );
 harness_check( 'packet_filed' === ( $day_four['status'] ?? '' ) && 4 === count( journal_titles() ), 'two packets with no source description were read as one topic' );
 
-// Day 5. The day-1 story again, from another outlet. That is the same topic,
-// so no second packet. No model read it, so the story is not spent: it stays
-// in the feed, and the day's packet is still free.
+// Day 5. The day-1 story again, from another outlet, as a pitch the editor
+// approved. That is the same topic, so no second packet. No model read it, so
+// the story is not spent: it is not marked seen, the pitch stays approved, no
+// follow-up run is queued, and the day's packet is still free.
 $GLOBALS['dispatch_test']['now'] += DAY_IN_SECONDS;
-$again  = packet_story( 5, 'Mubi Restores a Lost Senegal Road Film for Spring Rerelease', 'A lost Senegal road film returns: Mubi has restored it for a spring rerelease.', 'Deadline' );
+$again  = packet_story( 5, 'Mubi Restores a Lost Senegal Road Film for Spring Rerelease', 'A lost Senegal road film returns: Mubi has restored it for a spring rerelease.', 'Deadline' ) + array( 'pitch_id' => 7 );
 $plugin = packet_plugin( $again );
+Lunara_Dispatch_Pitches::$approved = array( $again );
 $plugin->ai_client->script = array( $passing() );
 $day_five = $plugin->run( false );
 harness_check( 4 === count( journal_titles() ), 'a second packet was filed for a story the Journal already holds' );
 harness_check( 100 === (int) ( $day_five['topic_duplicate_skips'][0]['matched_id'] ?? 0 ), 'the repeated story was not matched to the day-1 packet' );
 harness_check( array() === $plugin->feed_fetcher->seen, 'a story whose packet was not filed was marked seen' );
+harness_check( array() === Lunara_Dispatch_Pitches::$settled && Lunara_Dispatch_Pitches::has_approved(), 'the pitch of a story whose packet was not filed was closed' );
+harness_check( false === wp_next_scheduled( Lunara_Dispatch_Plugin::MANUAL_CRON_HOOK ), 'a run that filed nothing queued the next manual run for the waiting pitch' );
 harness_check( empty( $day_five['success'] ) && ! empty( $day_five['retry_required'] ) && 'ai_failed' === ( $day_five['status'] ?? '' ) && 'ai_overloaded' === ( $day_five['ai_error_code'] ?? '' ), 'the run with an unfiled packet did not end as a failed, retryable model failure' );
 harness_check( 0 === (int) ( $day_five['created'] ?? -1 ) && empty( $day_five['ai_fallback_used'] ), 'the run with an unfiled packet reported a fallback draft' );
 harness_check( Lunara_Dispatch_Health::packet_allowed_today( $GLOBALS['dispatch_test']['now'] ), 'an unfiled packet used the day\'s packet' );
@@ -149,5 +169,23 @@ $written = $plugin->run( false );
 harness_check( false !== strpos( (string) end( $plugin->ai_client->inputs ), $again['url'] ), 'the story kept by the unfiled packet was not offered to the model' );
 harness_check( 'topic_duplicate' === ( $written['status'] ?? '' ) && 100 === (int) ( $written['topic_duplicate_skips'][0]['matched_id'] ?? 0 ), 'a model-written entry on the packet\'s story was not matched to the packet: ' . wp_json_encode( array( $written['status'] ?? '', $written['quality_gate_skips'] ?? array() ) ) );
 harness_check( array( $again['url'] ) === $plugin->feed_fetcher->seen && 4 === count( journal_titles() ), 'a topic duplicate the model wrote was filed, or its story was kept' );
+harness_check( array( array( 'skipped', array( 7 ) ) ) === Lunara_Dispatch_Pitches::$settled, 'the pitch the model wrote as a topic duplicate was not closed as skipped' );
+
+// A packet the post builder turns away at its own packet check is the same
+// case: nothing was filed and no model read the story, so it is kept.
+$GLOBALS['dispatch_test']['now'] += DAY_IN_SECONDS;
+$kept   = packet_story( 6, 'Janus Reissues Tokyo Jazz Documentary With New Subtitles', 'Janus has reissued a Tokyo jazz documentary with new subtitles.' );
+$plugin = packet_plugin( $kept );
+$plugin->post_builder = new class() extends Harness_Builder {
+	public function split_into_individual_posts( $generated, $map, $type, $status, $context ) {
+		parent::split_into_individual_posts( $generated, $map, $type, $status, $context );
+		return array();
+	}
+	public function get_last_quality_gate_skips() { return array( array( 'title' => 'Janus Reissues Tokyo Jazz Documentary With New Subtitles', 'reason' => 'source packet marker missing' ) ); }
+};
+$plugin->ai_client->script = array( $passing() );
+$turned_away = $plugin->run( false );
+harness_check( ! empty( $plugin->post_builder->contexts[0]['source_packet_mode'] ) && 'ai_failed' === ( $turned_away['status'] ?? '' ) && ! empty( $turned_away['retry_required'] ), 'a packet that failed the packet check did not end the run as a failed, retryable model failure' );
+harness_check( array() === $plugin->feed_fetcher->seen && Lunara_Dispatch_Health::packet_allowed_today( $GLOBALS['dispatch_test']['now'] ), 'a packet that failed the packet check spent its story or the day\'s packet' );
 
 fwrite( STDOUT, "Dispatch packet topic runtime passed: {$GLOBALS['dispatch_test']['checks']} checks.\n" );
