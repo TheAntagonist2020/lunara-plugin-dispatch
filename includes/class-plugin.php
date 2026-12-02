@@ -1342,32 +1342,66 @@ class Lunara_Dispatch_Plugin {
     }
 
     /**
-     * Journal posts of the site-local day that a Dispatch run filed, in any
+     * Journal posts that a Dispatch run filed on the site-local day, in any
      * status. A trashed draft still used a model call, so it counts.
+     *
+     * The day is the day of filing. post_date is not that: Journal Foundation
+     * sets it to the publication time, so a draft of yesterday that goes out
+     * today would use one of today's filing slots.
      *
      * @param int $now Unix time.
      * @return int
      */
     public function count_drafts_today($now) {
-        $day = Lunara_Dispatch_Publish_Gate::local_day($now);
-        $ids = get_posts(array(
-            'post_type'        => 'journal',
-            'post_status'      => array('publish', 'future', 'draft', 'pending', 'private', 'trash'),
-            'fields'           => 'ids',
-            'posts_per_page'   => 50,
-            'no_found_rows'    => true,
-            'suppress_filters' => true,
-            'date_query'       => array(array(
-                'after'     => $day . ' 00:00:00',
-                'before'    => $day . ' 23:59:59',
-                'inclusive' => true,
-            )),
-            'meta_query'       => array(array(
+        $day   = Lunara_Dispatch_Publish_Gate::local_day($now);
+        // The newest Dispatch posts by ID: what was filed today is among them
+        // whatever its post_date says now.
+        $posts = get_posts(array(
+            'post_type'              => 'journal',
+            'post_status'            => array('publish', 'future', 'draft', 'pending', 'private', 'trash'),
+            'posts_per_page'         => 50,
+            'orderby'                => 'ID',
+            'order'                  => 'DESC',
+            'no_found_rows'          => true,
+            'suppress_filters'       => true,
+            'update_post_term_cache' => false,
+            'meta_query'             => array(array(
                 'key'     => '_lunara_dispatch_run_id',
                 'compare' => 'EXISTS',
             )),
         ));
-        return is_array($ids) ? count($ids) : 0;
+        $count = 0;
+        foreach (is_array($posts) ? $posts : array() as $post) {
+            if (is_object($post) && $day === self::filed_day($post)) {
+                $count++;
+            }
+        }
+        return $count;
+    }
+
+    /**
+     * The site-local day on which a Dispatch draft was filed. Journal
+     * Foundation stamps _lunara_journal_generated_at_gmt at ingest, from the
+     * time Dispatch hands over, and never rewrites it. A post without a
+     * readable stamp falls back to its post_date.
+     *
+     * @param object $post Journal post.
+     * @return string Y-m-d, or '' when the post has no usable date.
+     */
+    private static function filed_day($post) {
+        $filed = get_post_meta((int) $post->ID, '_lunara_journal_generated_at_gmt', true);
+        $filed = is_string($filed) ? trim($filed) : '';
+        if ('' !== $filed) {
+            // A GMT time with no zone in it; a value that names its zone is read as written.
+            $at = strtotime($filed . ' UTC');
+            if (false === $at) {
+                $at = strtotime($filed);
+            }
+            if (false !== $at && $at > 0) {
+                return Lunara_Dispatch_Publish_Gate::local_day($at);
+            }
+        }
+        return isset($post->post_date) ? substr((string) $post->post_date, 0, 10) : '';
     }
 
     /**

@@ -12,7 +12,7 @@
  *   options      Option store, used only when the test has no store of its own.
  *   meta         post ID => key => value.
  *   posts        post ID => object with post_content.
- *   today_posts  IDs get_posts() returns for the "Dispatch drafts today" query.
+ *   today_posts  IDs of the Dispatch drafts filed today, for the daily count.
  *   mail         Every wp_mail() call.
  */
 
@@ -110,9 +110,13 @@ if ( ! function_exists( 'get_posts' ) ) {
 				$keys[] = $clause['key'];
 			}
 		}
-		// The daily count: journal posts of the day that carry a Dispatch run ID.
-		if ( in_array( '_lunara_dispatch_run_id', $keys, true ) && isset( $args['date_query'] ) ) {
-			return array_values( $GLOBALS['dispatch_test']['today_posts'] );
+		// The daily count: the newest Journal posts with a Dispatch run ID, in
+		// any status. Each stand-in post was filed on the day of the run clock.
+		if ( in_array( '_lunara_dispatch_run_id', $keys, true ) && in_array( 'trash', (array) ( $args['post_status'] ?? array() ), true ) ) {
+			$today = gmdate( 'Y-m-d H:i:s', $GLOBALS['dispatch_test']['now'] > 0 ? $GLOBALS['dispatch_test']['now'] : time() );
+			return array_map( static function ( $id ) use ( $today ) {
+				return (object) array( 'ID' => (int) $id, 'post_date' => $today );
+			}, array_values( $GLOBALS['dispatch_test']['today_posts'] ) );
 		}
 		return array();
 	}
