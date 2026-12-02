@@ -223,6 +223,10 @@ function unreadable_check( $ok, $message ) {
     }
 }
 
+// 3.5.0: the run reads its clock, the day's draft count and the health state.
+// The stories are dated one hour before this clock.
+$GLOBALS['dispatch_test'] = array( 'now' => strtotime( '2026-11-11T12:00:00+00:00' ) );
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'dispatch-wp-stubs-fixture.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes/class-plugin.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes/class-pitches.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes/class-admin.php';
@@ -238,33 +242,43 @@ $attempts_option = Lunara_Dispatch_Plugin::UNREADABLE_OPTION;
 $limit           = Lunara_Dispatch_Plugin::MAX_UNREADABLE_ATTEMPTS;
 unreadable_check( 2 === $limit, 'this test walks a two-attempt limit; update it with the constant' );
 
-// 1. First unreadable answer: nothing is used up, the items wait for one more run.
+// 3.5.0: a run sends one source item to the model. The first of the feed's
+// fresh items is written; the rest wait.
+
+// 1. First unreadable answer: nothing is used up, the item waits for one more run.
 $plugin->feed_fetcher->items = array( unreadable_story( 1 ), unreadable_story( 2 ) );
 $first = $plugin->run( false );
 unreadable_check( empty( $first['success'] ) && ! empty( $first['retry_required'] ), 'the first unreadable run did not ask for a retry' );
-unreadable_check( false !== strpos( $first['message'], '2 source item(s) stay eligible for one more run' ), 'the first unreadable run did not say the items stay eligible' );
+unreadable_check( false !== strpos( $first['message'], '1 source item(s) stay eligible for one more run' ), 'the first unreadable run did not say the item stays eligible' );
 unreadable_check( array() === $plugin->feed_fetcher->seen, 'the first unreadable run marked items seen' );
-unreadable_check( 2 === count( get_option( $attempts_option, array() ) ), 'the first unreadable run did not count one attempt per item' );
+unreadable_check( 1 === count( get_option( $attempts_option, array() ) ), 'the first unreadable run did not count one attempt for its one item' );
+unreadable_check( 1 === (int) ( $first['deferred_source_items'] ?? -1 ), 'the second story was not left for a later run' );
 
-// 2. Second unreadable answer for the same items: they are set aside and never sent again.
+// 2. Second unreadable answer for the same item: it is set aside and never sent again.
 $second = $plugin->run( false );
 unreadable_check( empty( $second['success'] ) && empty( $second['retry_required'] ), 'the second unreadable run still asked for a retry' );
-unreadable_check( false !== strpos( $second['message'], '2 source item(s) set aside after 2 attempts' ), 'the second unreadable run did not say the items were set aside' );
-unreadable_check( 2 === count( $plugin->feed_fetcher->seen ), 'items that used every attempt were not marked seen' );
-unreadable_check( array() === get_option( $attempts_option, array() ), 'attempt counters were kept for items that were set aside' );
-$calls_before_third = $plugin->ai_client->calls;
-$third = $plugin->run( false );
-unreadable_check( ! empty( $third['success'] ) && false !== strpos( $third['message'], 'No new items' ), 'a third run did not find the queue empty' );
-unreadable_check( $calls_before_third === $plugin->ai_client->calls, 'a set-aside item was sent to the model again' );
+unreadable_check( false !== strpos( $second['message'], '1 source item(s) set aside after 2 attempts' ), 'the second unreadable run did not say the item was set aside' );
+unreadable_check( array( 'https://example.com/story-1' ) === $plugin->feed_fetcher->seen, 'the item that used every attempt was not marked seen, or its neighbour was' );
+unreadable_check( array() === get_option( $attempts_option, array() ), 'attempt counters were kept for an item that was set aside' );
+// The story behind it gets its own two attempts.
+$plugin->run( false );
+$plugin->run( false );
+unreadable_check( 2 === count( $plugin->feed_fetcher->seen ), 'the second story was not set aside after its own two attempts' );
+$calls_before_empty = $plugin->ai_client->calls;
+$empty_queue = $plugin->run( false );
+unreadable_check( ! empty( $empty_queue['success'] ) && false !== strpos( $empty_queue['message'], 'No new items' ), 'a run after both stories were set aside did not find the queue empty' );
+unreadable_check( $calls_before_empty === $plugin->ai_client->calls, 'a set-aside item was sent to the model again' );
 
-// 3. Attempts are counted per item: a story on its second attempt is set aside while a new one beside it waits.
+// 3. Attempts are counted per item: a higher-priority story that takes the next two runs does not use up the attempts of the story that waits.
 $plugin->feed_fetcher->items = array( unreadable_story( 3 ) );
 $plugin->run( false );
-$plugin->feed_fetcher->items = array( unreadable_story( 3 ), unreadable_story( 4 ) );
+$plugin->feed_fetcher->items = array( unreadable_story( 3 ), unreadable_story( 4, array( 'priority' => 9 ) ) );
+$plugin->run( false );
+unreadable_check( 2 === count( get_option( $attempts_option, array() ) ) && ! in_array( 'https://example.com/story-3', $plugin->feed_fetcher->seen, true ), 'a run on another story changed the waiting story' );
 $mixed = $plugin->run( false );
-unreadable_check( ! empty( $mixed['retry_required'] ) && false !== strpos( $mixed['message'], '1 source item(s) stay eligible for one more run' ), 'a mixed run did not keep the new item eligible' );
-unreadable_check( in_array( 'https://example.com/story-3', $plugin->feed_fetcher->seen, true ), 'the item on its second attempt was not set aside' );
-unreadable_check( ! in_array( 'https://example.com/story-4', $plugin->feed_fetcher->seen, true ), 'the item on its first attempt was set aside early' );
+unreadable_check( false !== strpos( $mixed['message'], '1 source item(s) set aside after 2 attempts' ), 'the story on its second attempt was not set aside' );
+unreadable_check( in_array( 'https://example.com/story-4', $plugin->feed_fetcher->seen, true ), 'the item on its second attempt was not marked seen' );
+unreadable_check( ! in_array( 'https://example.com/story-3', $plugin->feed_fetcher->seen, true ) && 1 === count( get_option( $attempts_option, array() ) ), 'the item with one attempt left was set aside early' );
 
 // 4. A run that writes the story clears its counter.
 $plugin->post_builder->readable = true;

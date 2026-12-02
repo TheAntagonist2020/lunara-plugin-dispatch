@@ -226,6 +226,9 @@ class Dispatch_Pitch_Request {
     public function get_method() { return $this->method; }
 }
 
+// 3.5.0: the run reads its clock, the day's draft count and the health state.
+$GLOBALS['dispatch_test'] = array( 'now' => strtotime( '2026-09-26T12:00:00+00:00' ) );
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'dispatch-wp-stubs-fixture.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes/class-plugin.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes/class-pitches.php';
 

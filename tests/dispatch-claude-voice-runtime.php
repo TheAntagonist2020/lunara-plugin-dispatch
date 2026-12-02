@@ -252,8 +252,9 @@ if ( 'revision' === $part ) {
 	}
 	class CV_Builder {
 		public $written = array();
+		public $contexts = array();
 		public function get_target_post_type() { return 'journal'; }
-		public function split_into_individual_posts( $generated, $a, $type, $status, $context ) { $this->written[] = $generated; return array( 101 ); }
+		public function split_into_individual_posts( $generated, $a, $type, $status, $context ) { $this->written[] = $generated; $this->contexts[] = $context; return array( 101 ); }
 		public function get_last_topic_duplicate_skips() { return array(); }
 		public function get_last_quality_gate_skips() { return array(); }
 		public function get_last_insertion_failures() { return array(); }
@@ -271,6 +272,9 @@ if ( 'revision' === $part ) {
 		public static function model_for_provider() { return 'claude-opus-5'; }
 		public static function house_tells() { return array( 'notably,', 'poised to' ); }
 	}
+	// 3.5.0: the run reads its clock, the day's draft count and the health state.
+	$GLOBALS['dispatch_test'] = array( 'now' => strtotime( '2026-09-26T12:00:00+00:00' ) );
+	require __DIR__ . '/dispatch-wp-stubs-fixture.php';
 	require $root . '/includes/class-post-builder.php';
 	require $root . '/includes/class-plugin.php';
 
@@ -298,6 +302,8 @@ if ( 'revision' === $part ) {
 	$report = get_option( Lunara_Dispatch_Plugin::REPORT_OPTION );
 	cv_check( true === $report['voice_revision']['revised'] && array() === $report['voice_revision']['tells_remaining'] && 3 === count( $report['voice_revision']['tells_found'] ), 'The run report must record the revision.' );
 	cv_check( 200 === $report['ai_usage']['input_tokens'] && 100 === $report['ai_usage']['output_tokens'] && 0.002 === $report['ai_usage']['estimated_cost_usd'], 'The run report must total both calls.' );
+	// 3.5.0: the publish gate reads the revision outcome from the run context.
+	cv_check( array() === ( $plugin->post_builder->contexts[0]['voice_revision']['tells_remaining'] ?? null ), 'A clean revision must reach the draft step with no tells remaining.' );
 
 	// 2. A clean draft costs no second call. Whole words only: "notablyish" is not a tell.
 	$plugin->ai_client    = new CV_AI();
@@ -315,6 +321,7 @@ if ( 'revision' === $part ) {
 	cv_check( array( $tainted ) === $plugin->post_builder->written, 'A failed revision must not lose the draft.' );
 	$report = get_option( Lunara_Dispatch_Plugin::REPORT_OPTION );
 	cv_check( false === $report['voice_revision']['revised'] && 'ai_refusal' === $report['voice_revision']['error_code'], 'A failed revision must be reported with its reason.' );
+	cv_check( 3 === count( $plugin->post_builder->contexts[0]['voice_revision']['tells_remaining'] ?? array() ), 'A failed revision must reach the draft step with its tells still open, so the publish gate holds the draft.' );
 
 	// 4. A revision that turns into a skip marker does not throw the draft away.
 	$plugin->ai_client    = new CV_AI();

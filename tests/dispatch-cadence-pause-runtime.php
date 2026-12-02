@@ -16,7 +16,7 @@ class WP_Error {
 function is_wp_error( $value ) { return $value instanceof WP_Error; }
 function get_option( $key, $default = false ) { return $GLOBALS['options'][ $key ] ?? $default; }
 function update_option( $key, $value, $autoload = false ) { $GLOBALS['options'][ $key ] = $value; return true; }
-function update_post_meta() { return true; }
+function update_post_meta( $post_id, $key, $value ) { $GLOBALS['meta'][ (int) $post_id ][ $key ] = $value; return true; }
 
 class Lunara_Dispatch_Control_Plane_Client {
 	public static function enabled() { return ! empty( $GLOBALS['dispatch_enabled'] ); }
@@ -52,6 +52,7 @@ $topic = array(
 	'source' => 'Empire',
 );
 $paused = Lunara_Dispatch_Cadence::fill_due_slots( array(
+	'manual' => true,
 	'now' => $now,
 	'filed' => 0,
 	'candidates' => array( $topic ),
@@ -63,10 +64,17 @@ pause_check( 0 === $paused['created'] && 'draft' === $paused['post_status'], 'Di
 
 $GLOBALS['dispatch_enabled'] = true;
 $refused = Lunara_Dispatch_Cadence::fill_due_slots( array(
+	'manual' => true,
 	'now' => $now,
 	'filed' => 0,
 	'candidates' => array( $topic ),
 ) );
 pause_check( 0 === $refused['created'] && ! empty( $refused['errors'] ), 'a Foundation result that comes back published is refused' );
+
+// 3.5.0: a draft the composer stores says in its own meta that it is no
+// publish candidate, so Journal Foundation never has to guess.
+$gate = $GLOBALS['meta'][99]['_lunara_dispatch_publish_gate'] ?? null;
+pause_check( is_array( $gate ) && false === $gate['passed'] && false === $gate['checks']['model_written']['ok'], 'a composer draft carries a failing publish gate' );
+pause_check( array( 'passed', 'checks', 'checked_at', 'dispatch_version' ) === array_keys( $gate ), 'the composer gate uses the shared verdict shape' );
 
 fwrite( STDOUT, "Dispatch cadence pause runtime passed: {$GLOBALS['checks']} checks.\n" );
