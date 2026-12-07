@@ -24,6 +24,12 @@ final class Lunara_Dispatch_Health {
 	const QUIET_RUNS          = 3;
 	// A run holds its lock for 20 minutes at most. A start older than that never finished.
 	const UNFINISHED_AFTER    = 1200;
+	// How Dispatch 3.4.8 and older wrote a run that was told not to write. Those lines carry no status code.
+	const OLD_NEUTRAL_SENTENCES = array(
+		'disabled'      => 'Automation is disabled.',
+		'locked'        => 'Another dispatch run is already in progress.',
+		'pitches_filed' => 'Pitch mode: filed ',
+	);
 
 	/**
 	 * Run states that are not a missed draft: the run was told not to write.
@@ -32,6 +38,32 @@ final class Lunara_Dispatch_Health {
 	 */
 	public static function neutral_statuses() {
 		return array( 'started', 'daily_limit', 'disabled', 'locked', 'pitches_filed' );
+	}
+
+	/**
+	 * The status code of one history line. A line that Dispatch 3.4.8 or an
+	 * older release wrote has no code, only the sentence. Three of those
+	 * sentences mean that the run was told not to write: automation was
+	 * switched off, another run held the lock, or pitch mode filed pitches.
+	 * Every other old line has no code and counts as a run that could write.
+	 *
+	 * @param array $report One line of the run history.
+	 * @return string
+	 */
+	public static function report_status( $report ) {
+		if ( ! is_array( $report ) ) {
+			return '';
+		}
+		if ( isset( $report['status'] ) ) {
+			return self::code( $report['status'] );
+		}
+		$message = is_scalar( $report['message'] ?? null ) ? (string) $report['message'] : '';
+		foreach ( self::OLD_NEUTRAL_SENTENCES as $status => $start ) {
+			if ( 0 === strpos( $message, $start ) ) {
+				return $status;
+			}
+		}
+		return '';
 	}
 
 	public static function bootstrap() {
@@ -175,7 +207,8 @@ final class Lunara_Dispatch_Health {
 
 	/**
 	 * How many of the newest runs in a row filed no draft. A run that was told
-	 * not to write (daily limit, switched off, pitch mode) is passed over.
+	 * not to write (daily limit, switched off, locked, pitch mode) is passed
+	 * over, also when Dispatch 3.4.8 wrote its line.
 	 *
 	 * @param array $history Reports, newest first.
 	 * @return int
@@ -189,7 +222,7 @@ final class Lunara_Dispatch_Health {
 			if ( ! empty( $report['created'] ) ) {
 				break;
 			}
-			if ( in_array( self::code( $report['status'] ?? '' ), self::neutral_statuses(), true ) ) {
+			if ( in_array( self::report_status( $report ), self::neutral_statuses(), true ) ) {
 				continue;
 			}
 			$count++;

@@ -127,6 +127,41 @@ harness_check( array() === health_codes(), 'a new draft did not clear the quiet-
 // A run that was told not to write is not a missed draft.
 harness_check( 0 === Lunara_Dispatch_Health::quiet_runs( array( health_run( 'daily_limit' ), health_run( 'daily_limit' ), health_run( 'pitches_filed' ), health_run( 'disabled', 0, false ), health_run( 'drafted', 1 ) ) ), 'runs stopped by the daily limit, pitch mode or the switch counted as missed drafts' );
 harness_check( 2 === Lunara_Dispatch_Health::quiet_runs( array( health_run( 'daily_limit' ), health_run( 'no_new_items' ), health_run( 'started', 0, false ), health_run( 'quality_gate' ), health_run( 'drafted', 1 ), health_run( 'no_new_items' ) ) ), 'quiet runs were not counted back to the last draft' );
+// A site upgraded in place holds history lines that Dispatch 3.4.8 wrote. Such
+// a line has no status code, only the sentence. A switched-off run, a locked
+// run and a pitch-mode run of 3.4.8 are not missed drafts either; every other
+// 3.4.8 run that filed nothing still is.
+$old_line = static function ( $success, $message, $created = 0 ) {
+	return array( 'run_id' => 'old', 'timestamp_gmt' => '2026-12-06 10:00:00', 'success' => $success, 'message' => $message, 'created' => $created, 'imported' => 0, 'post_status' => 'draft', 'feed_errors' => array(), 'retry_required' => false, 'ai_error_code' => '' );
+};
+$old_told_not_to_write = array(
+	$old_line( false, 'Automation is disabled. Enable it in settings or use Run Now.' ),
+	$old_line( false, 'Another dispatch run is already in progress. Try again in a minute.' ),
+	$old_line( true, 'Pitch mode: filed 3 new pitch(es); 5 waiting for the editor in the LUNARA FILM Hub. No drafts written.' ),
+);
+harness_check( 0 === Lunara_Dispatch_Health::quiet_runs( $old_told_not_to_write ), 'a 3.4.8 run that was switched off, locked or in pitch mode counted as a missed draft' );
+$old_quiet = array(
+	$old_line( false, 'Lunara Journal Foundation is not active. Dispatch cannot run without it.' ),
+	$old_line( true, 'No new items to import across all enabled sources.' ),
+	$old_line( false, 'The AI provider was unavailable.' ),
+);
+harness_check( 3 === Lunara_Dispatch_Health::quiet_runs( $old_quiet ), 'a 3.4.8 run that could write and filed nothing is no longer counted' );
+harness_check( 2 === Lunara_Dispatch_Health::quiet_runs( array_merge( array( health_run( 'no_new_items' ), health_run( 'disabled', 0, false ) ), $old_told_not_to_write, array( $old_quiet[1], $old_line( true, 'Created 1 draft post(s).', 1 ), $old_quiet[2] ) ) ), 'the count over 3.5.0 lines on top of 3.4.8 lines is wrong' );
+// The alarm after an upgrade: the first 3.5.0 run that files nothing, on top
+// of 3.4.8 runs that were told not to write, is one quiet run and no alarm.
+health_reset();
+update_option( Lunara_Dispatch_Plugin::HISTORY_OPTION, $old_told_not_to_write );
+$plugin = harness_plugin();
+$plugin->run( false );
+harness_check( 1 === Lunara_Dispatch_Health::state()['quiet_runs'] && array() === health_codes(), 'the first quiet run after the upgrade raised the alarm with 3.4.8 runs that were told not to write' );
+// With real quiet runs of 3.4.8 below it, the same run is the third and the alarm is true.
+health_reset();
+update_option( Lunara_Dispatch_Plugin::HISTORY_OPTION, array( $old_quiet[1], $old_quiet[2] ) );
+$plugin = harness_plugin();
+$plugin->run( false );
+harness_check( 3 === Lunara_Dispatch_Health::state()['quiet_runs'] && array( 'quiet_runs' ) === health_codes(), 'two quiet 3.4.8 runs and one quiet 3.5.0 run did not raise the alarm' );
+health_reset();
+
 // With automation switched off nobody expects a draft.
 Lunara_Dispatch_Health::record_run( array( 'status' => 'no_new_items', 'success' => true, 'timestamp_gmt' => gmdate( 'Y-m-d H:i:s', $now ) ), array( health_run( 'no_new_items' ), health_run( 'no_new_items' ), health_run( 'no_new_items' ) ), $now );
 harness_check( array( 'quiet_runs' ) === health_codes(), 'the recorded quiet runs are not reported' );
