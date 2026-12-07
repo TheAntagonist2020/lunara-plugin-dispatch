@@ -234,15 +234,15 @@ class Lunara_Dispatch_Plugin {
     private function source_context_for_post($post_id) {
         $source_url = '';
         $source_label = '';
-        $source_items = function_exists('get_field') ? get_field('journal_source_items', (int) $post_id) : array();
+        $source_items = Lunara_Dispatch_Journal_Ingest_Bridge::read_source_items((int) $post_id);
         if (is_array($source_items)) {
             foreach ($source_items as $source) {
                 if (!is_array($source) || empty($source['source_url'])) {
                     continue;
                 }
                 $source_url = esc_url_raw((string) $source['source_url'], array('https'));
-                $source_label = sanitize_text_field((string) ($source['source_publication'] ?? ''));
                 if ('' !== $source_url) {
+                    $source_label = sanitize_text_field((string) ($source['source_publication'] ?? ''));
                     break;
                 }
             }
