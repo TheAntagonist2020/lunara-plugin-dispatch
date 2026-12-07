@@ -245,8 +245,9 @@ class Lunara_Dispatch_Plugin {
     private function source_context_for_post($post_id) {
         $source_url = '';
         $source_label = '';
-        // 3.5.0: post meta only. Journal Foundation's reader when it is active,
-        // else the same two stored shapes read here.
+        // Post meta only (3.4.8). Journal Foundation's reader when it is active,
+        // else the same two stored shapes read here. The publication name is
+        // taken from the row whose address is used, never from a rejected row.
         $source_items = Lunara_Dispatch_Journal_Ingest_Bridge::read_source_items((int) $post_id);
         if (is_array($source_items)) {
             foreach ($source_items as $source) {
@@ -254,8 +255,8 @@ class Lunara_Dispatch_Plugin {
                     continue;
                 }
                 $source_url = esc_url_raw((string) $source['source_url'], array('https'));
-                $source_label = sanitize_text_field((string) ($source['source_publication'] ?? ''));
                 if ('' !== $source_url) {
+                    $source_label = sanitize_text_field((string) ($source['source_publication'] ?? ''));
                     break;
                 }
             }

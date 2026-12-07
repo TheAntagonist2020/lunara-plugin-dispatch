@@ -10,6 +10,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 require_once __DIR__ . '/class-publish-gate.php';
 
 final class Lunara_Dispatch_Journal_Ingest_Bridge {
+    // Match the native Journal reader when it is installed.
+    private const MAX_STORED_SOURCE_ROWS = 50;
+
     /** Sub-fields of one stored source row, in the order Journal Foundation stores them. */
     const SOURCE_ROW_KEYS = array( 'source_headline', 'source_publication', 'source_author', 'source_url', 'source_published_at', 'source_reliability', 'source_excerpt' );
 
@@ -194,7 +197,7 @@ final class Lunara_Dispatch_Journal_Ingest_Bridge {
             return $rows;
         }
         // The row-count shape. The count is bounded; a stray number never loops far.
-        $count = is_numeric( $stored ) ? min( 20, max( 0, (int) $stored ) ) : 0;
+        $count = is_scalar( $stored ) && ctype_digit( (string) $stored ) ? min( self::MAX_STORED_SOURCE_ROWS, (int) $stored ) : 0;
         for ( $index = 0; $index < $count; $index++ ) {
             $row = array();
             foreach ( self::SOURCE_ROW_KEYS as $key ) {
