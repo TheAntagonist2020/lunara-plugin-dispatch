@@ -1,186 +1,115 @@
 <?php
 /**
- * End-to-end worker contract: an OpenAI billing failure still creates drafts.
+ * What a run does when the model call fails (3.5.0).
+ *
+ * Before 3.5.0 every failure filed source packets and marked the stories
+ * seen. On 2026-11-13 the live account ran out of credit, and the run spent
+ * its stories on packets that say "not publishable copy". Now:
+ *
+ * - a rejected key, an empty account or a missing key files nothing, keeps
+ *   the story for the run after the fix, and leaves a failure on record;
+ * - a passing failure (rate limit, timeout) may leave one source packet per
+ *   site-local day, for one story; after that it files nothing;
+ * - the first model call that works clears the failure record.
+ *
  * Run: php tests/dispatch-ai-fallback-runtime.php
  */
 
-$root = dirname( __DIR__ );
-define( 'ABSPATH', $root . DIRECTORY_SEPARATOR );
-define( 'LUNARA_DISPATCH_DIR', $root . DIRECTORY_SEPARATOR );
-define( 'LUNARA_DISPATCH_VERSION', '3.4.0' );
-define( 'MINUTE_IN_SECONDS', 60 );
-define( 'HOUR_IN_SECONDS', 3600 );
+require __DIR__ . DIRECTORY_SEPARATOR . 'dispatch-run-harness-fixture.php';
 
-$fallback_options = array();
+$failure_option = Lunara_Dispatch_Health::FAILURE_OPTION;
+$stories        = array( harness_story( 1 ), harness_story( 2 ), harness_story( 3 ) );
 
-class WP_Error {
-	private $code;
-	private $message;
-	public function __construct( $code = '', $message = '' ) { $this->code = $code; $this->message = $message; }
-	public function get_error_code() { return $this->code; }
-	public function get_error_message() { return $this->message; }
-}
-
-function is_wp_error( $value ) { return $value instanceof WP_Error; }
-function is_admin() { return false; }
-function add_filter() { return true; }
-function add_action() { return true; }
-function wp_generate_uuid4() { return 'fallback-run-1'; }
-function wp_json_encode( $value ) { return json_encode( $value ); }
-function wp_cache_delete() { return true; }
-function sanitize_key( $value ) { return strtolower( preg_replace( '/[^a-z0-9_\-]/', '', (string) $value ) ); }
-function sanitize_text_field( $value ) { return trim( strip_tags( (string) $value ) ); }
-function sanitize_textarea_field( $value ) { return sanitize_text_field( $value ); }
-function absint( $value ) { return abs( (int) $value ); }
-function wp_strip_all_tags( $value ) { return strip_tags( (string) $value ); }
-function get_bloginfo() { return 'UTF-8'; }
-function wp_trim_words( $text, $count, $more = null ) {
-	$words = preg_split( '/\s+/', trim( (string) $text ) );
-	return count( $words ) > $count ? implode( ' ', array_slice( $words, 0, $count ) ) . $more : (string) $text;
-}
-function esc_url_raw( $value ) { return filter_var( (string) $value, FILTER_SANITIZE_URL ); }
-function esc_url( $value ) { return esc_url_raw( $value ); }
-function esc_html( $value ) { return htmlspecialchars( (string) $value, ENT_QUOTES, 'UTF-8' ); }
-function current_time() { return '2026-08-14 18:00:00'; }
-function has_post_thumbnail( $post_id ) { return 501 === (int) $post_id; }
-function get_post_thumbnail_id( $post_id ) { return 501 === (int) $post_id ? 901 : 0; }
-
-function add_option( $key, $value ) {
-	global $fallback_options;
-	if ( array_key_exists( $key, $fallback_options ) ) { return false; }
-	$fallback_options[ $key ] = $value;
-	return true;
-}
-function get_option( $key, $default = false ) {
-	global $fallback_options;
-	return array_key_exists( $key, $fallback_options ) ? $fallback_options[ $key ] : $default;
-}
-function update_option( $key, $value ) {
-	global $fallback_options;
-	$fallback_options[ $key ] = $value;
-	return true;
-}
-
-class Fallback_Wpdb {
-	public $options = 'wp_options';
-	private $args = array();
-	public function prepare( $query, ...$args ) { $this->args = $args; return $query; }
-	public function get_var() { return get_option( Lunara_Dispatch_Plugin::LOCK_KEY, '' ); }
-	public function query( $query ) {
-		global $fallback_options;
-		if ( 0 === strpos( trim( $query ), 'UPDATE' ) ) {
-			$fallback_options[ Lunara_Dispatch_Plugin::LOCK_KEY ] = $this->args[0];
-			return 1;
-		}
-		if ( 0 === strpos( trim( $query ), 'DELETE' ) ) {
-			unset( $fallback_options[ Lunara_Dispatch_Plugin::LOCK_KEY ] );
-			return 1;
-		}
-		return 0;
-	}
-}
-$wpdb = new Fallback_Wpdb();
-
-class Lunara_Journal_Control_Plane {}
-class Lunara_Dispatch_Control_Plane_Client {
-	public static function available() { return true; }
-	public static function enabled() { return true; }
-	public static function provider() { return 'openai'; }
-	public static function model_for_provider() { return 'gpt-4.1'; }
-	public static function post_status() { return 'draft'; }
-	public static function runtime_config() { return array( 'protocol_version' => '1.2.1', 'config_version' => '25' ); }
-}
-
-class Fallback_Feed {
-	public $seen = false;
-	public $seen_count = 0;
-	public function fetch_all() {
-		return array(
-			'items' => array(
-			array(
-				'title' => 'The Studio Fight Has Become the Movie',
-				'url' => 'https://example.com/studio-fight',
-				'source_label' => 'Example Trade',
-				'published_at' => '2026-08-14 12:00:00',
-				'description' => 'A filmmaker challenged the studio version of events and turned a routine release dispute into a revealing argument about leverage.',
-				'image_url' => 'https://example.com/studio-fight.jpg',
-				'image_source_verified' => true,
-				'fingerprint' => 'fallback-source-1',
-			),
-			array( 'title' => 'The Sequel Deal Is Now the Real Drama', 'url' => 'https://example.com/sequel', 'source_label' => 'Example Trade', 'description' => 'A sequel negotiation has become more revealing than the official announcement.', 'fingerprint' => 'fallback-source-2' ),
-			array( 'title' => 'A Festival Sale Exposes the Streaming Retreat', 'url' => 'https://example.com/festival', 'source_label' => 'Example Daily', 'description' => 'The acquisition terms show how quickly the streaming market has changed.', 'fingerprint' => 'fallback-source-3' ),
-			array( 'title' => 'The Fourth Story Must Wait for the Next Run', 'url' => 'https://example.com/deferred', 'source_label' => 'Example Daily', 'description' => 'This source should remain eligible rather than overflowing the bounded AI run.', 'fingerprint' => 'fallback-source-4' ),
-			),
-			'skipped_duplicates' => 0,
-			'errors' => array(),
-		);
-	}
-	public function mark_seen( $items ) { $this->seen = true; $this->seen_count = count( $items ); }
-}
-class Fallback_Source_Reader {
-	public function hydrate_items( $items ) {
-		return array( 'items' => $items, 'ready' => 1, 'fallback' => 0, 'cache_hits' => 0, 'errors' => array() );
-	}
-}
-class Fallback_AI {
-	public function generate() { return new WP_Error( 'ai_billing_error', 'OpenAI error: no credits remain.' ); }
-	public function get_last_usage() {
-		return array( 'requested_model' => 'gpt-4.1', 'effective_model' => 'gpt-5.4-mini', 'max_output_tokens' => 2200 );
-	}
-}
-class Fallback_Post_Builder {
-	public $html = '';
-	public $context = array();
-	public function get_target_post_type() { return 'journal'; }
-	public function split_into_individual_posts( $html, $map, $type, $status, $context ) {
-		unset( $map, $type, $status );
-		$this->html = $html;
-		$this->context = $context;
-		return array( 501 );
-	}
-	public function get_last_topic_duplicate_skips() { return array(); }
-	public function get_last_quality_gate_skips() { return array(); }
-	public function get_last_insertion_failures() { return array(); }
-}
-class Fallback_Image_Handler {
-	public function assign_images_to_posts() { return array( 'sideloaded' => 1, 'matched' => 1 ); }
-}
-
-require_once $root . DIRECTORY_SEPARATOR . 'includes' . DIRECTORY_SEPARATOR . 'class-source-packet-builder.php';
-require_once $root . DIRECTORY_SEPARATOR . 'includes' . DIRECTORY_SEPARATOR . 'class-plugin.php';
-
-$plugin = Lunara_Dispatch_Plugin::instance();
-$plugin->feed_fetcher = new Fallback_Feed();
-$plugin->source_reader = new Fallback_Source_Reader();
-$plugin->ai_client = new Fallback_AI();
-$plugin->post_builder = new Fallback_Post_Builder();
-$plugin->image_handler = new Fallback_Image_Handler();
-
-$result = $plugin->run( true );
-if ( empty( $result['success'] ) || empty( $result['ai_fallback_used'] ) || 1 !== (int) $result['created'] ) {
-	fwrite( STDERR, "Billing failure stopped Dispatch instead of creating a source-packet draft.\n" );
-	exit( 1 );
-}
-if ( 'source_packet' !== ( $plugin->post_builder->context['provider'] ?? '' ) || empty( $plugin->post_builder->context['source_packet_mode'] ) ) {
-	fwrite( STDERR, "Fallback provenance did not identify the no-AI source-packet path.\n" );
-	exit( 1 );
-}
-if ( 12 !== substr_count( $plugin->post_builder->html, '<!-- wp:paragraph -->' ) || false === strpos( $plugin->post_builder->html, 'https://example.com/studio-fight' ) ) {
-	fwrite( STDERR, "Fallback draft lost editable blocks or original provenance.\n" );
-	exit( 1 );
-}
-if ( ! $plugin->feed_fetcher->seen || 3 !== $plugin->feed_fetcher->seen_count || 1 !== (int) $result['created_with_featured_image'] ) {
-	fwrite( STDERR, "Successful fallback did not complete seen-state or image accounting.\n" );
-	exit( 1 );
-}
-if ( 1 !== (int) ( $result['deferred_source_items'] ?? 0 ) || false !== strpos( $plugin->post_builder->html, 'https://example.com/deferred' ) ) {
-	fwrite( STDERR, "Per-run source bound did not defer overflow safely.\n" );
-	exit( 1 );
-}
+// 1. Billing error: no packet, no draft, the story is not marked seen.
+$plugin = harness_plugin();
+$plugin->feed_fetcher->items = $stories;
+$plugin->ai_client->script   = array( new WP_Error( 'ai_billing_error', 'Claude error: Your credit balance is too low.' ) );
+$billing = $plugin->run( false );
+harness_check( empty( $billing['success'] ) && ! empty( $billing['retry_required'] ), 'a billing failure did not end the run as failed and retryable' );
+harness_check( array() === $plugin->post_builder->html, 'a billing failure filed a draft or a source packet' );
+harness_check( array() === $plugin->feed_fetcher->seen, 'a billing failure marked the story seen' );
+harness_check( empty( $billing['ai_fallback_used'] ) && 0 === (int) ( $billing['created'] ?? -1 ), 'a billing failure reported a fallback draft' );
 $report = get_option( Lunara_Dispatch_Plugin::REPORT_OPTION, array() );
-if ( empty( $report['ai_fallback_used'] ) || 'ai_billing_error' !== ( $report['ai_error_code'] ?? '' ) ) {
-	fwrite( STDERR, "Last-run report did not preserve fallback evidence.\n" );
-	exit( 1 );
+harness_check( 'ai_billing_error' === ( $report['status'] ?? '' ) && 'ai_billing_error' === ( $report['ai_error_code'] ?? '' ) && false === ( $report['ai_fallback_used'] ?? null ), 'the run report does not carry the billing failure as its status' );
+$record = get_option( $failure_option, array() );
+harness_check( 'ai_billing_error' === ( $record['code'] ?? '' ) && gmdate( 'c', $GLOBALS['dispatch_test']['now'] ) === ( $record['at'] ?? '' ) && 1 === ( $record['count'] ?? 0 ), 'the failure was not recorded with its code and time' );
+
+// 2. The same failure on the next run: still nothing spent, and the record counts it.
+$GLOBALS['dispatch_test']['now'] += 4 * HOUR_IN_SECONDS;
+$plugin->ai_client->script = array( new WP_Error( 'ai_billing_error', 'Claude error: Your credit balance is too low.' ) );
+$plugin->run( false );
+$record = get_option( $failure_option, array() );
+harness_check( 2 === ( $record['count'] ?? 0 ) && gmdate( 'c', $GLOBALS['dispatch_test']['now'] - 4 * HOUR_IN_SECONDS ) === ( $record['first_at'] ?? '' ), 'a repeated failure did not keep its first time and count' );
+harness_check( array() === $plugin->feed_fetcher->seen && array() === $plugin->post_builder->html, 'a repeated billing failure spent a story' );
+harness_check( false !== strpos( $plugin->ai_client->inputs[1], 'https://example.com/story-1' ), 'the story kept by the first failure was not offered again' );
+
+// 3. An auth error and a missing key behave the same way.
+foreach ( array( 'ai_auth_error', 'missing_api_key' ) as $hard_code ) {
+	$plugin->ai_client->script = array( new WP_Error( $hard_code, 'provider said no' ) );
+	$hard = $plugin->run( false );
+	harness_check( empty( $hard['success'] ) && array() === $plugin->post_builder->html && array() === $plugin->feed_fetcher->seen, $hard_code . ' filed something or spent a story' );
+	harness_check( $hard_code === ( get_option( $failure_option, array() )['code'] ?? '' ), $hard_code . ' was not put on record' );
 }
 
-echo "Dispatch AI fallback runtime passed.\n";
+// 4. The first model call that works writes the kept story and clears the record.
+$plugin->ai_client->script = array( '<h3>The Story the Billing Failure Kept</h3><p>Written at last.</p>' );
+$recovered = $plugin->run( false );
+harness_check( ! empty( $recovered['success'] ) && 1 === (int) $recovered['created'], 'the run after the fix did not write the kept story' );
+harness_check( array( 'https://example.com/story-1' ) === $plugin->feed_fetcher->seen, 'the written story was not marked seen, or another story was' );
+harness_check( array() === get_option( $failure_option, array() ), 'a working model call did not clear the failure record' );
+
+// 5. A passing failure: one source packet, for one story, never a publish candidate.
+$GLOBALS['dispatch_test']['now'] = strtotime( '2026-12-02T03:00:00+00:00' );
+$plugin = harness_plugin();
+$plugin->feed_fetcher->items = array( harness_story( 4, array( 'published_at' => '2026-12-02T02:00:00+00:00' ) ), harness_story( 5, array( 'published_at' => '2026-12-02T01:00:00+00:00' ) ) );
+$plugin->ai_client->script   = array( new WP_Error( 'ai_rate_limit', 'Claude error: slow down.' ) );
+$packet = $plugin->run( false );
+harness_check( ! empty( $packet['success'] ) && ! empty( $packet['ai_fallback_used'] ) && 1 === (int) $packet['created'], 'a rate-limit failure did not leave one source packet' );
+harness_check( 1 === count( $plugin->post_builder->html ) && 1 === substr_count( $plugin->post_builder->html[0], Lunara_Dispatch_Source_Packet_Builder::MARKER ), 'the packet does not hold exactly one story' );
+harness_check( false !== strpos( $plugin->post_builder->html[0], 'https://example.com/story-4' ) && false === strpos( $plugin->post_builder->html[0], 'https://example.com/story-5' ), 'the packet is not for the one story of the run' );
+harness_check( 'source_packet' === ( $plugin->post_builder->contexts[0]['provider'] ?? '' ) && ! empty( $plugin->post_builder->contexts[0]['source_packet_mode'] ), 'the packet does not say that no model wrote it' );
+harness_check( array( 'https://example.com/story-4' ) === $plugin->feed_fetcher->seen, 'the packet story was not marked seen, or another story was' );
+$report = get_option( Lunara_Dispatch_Plugin::REPORT_OPTION, array() );
+harness_check( 'packet_filed' === ( $report['status'] ?? '' ) && 'ai_rate_limit' === ( $report['ai_error_code'] ?? '' ) && true === ( $report['ai_fallback_used'] ?? null ), 'the run report does not show the packet and its cause' );
+harness_check( array() === get_option( $failure_option, array() ), 'a passing failure was put on record as a key or billing failure' );
+
+// 6. A second passing failure the same day: nothing filed, the story waits.
+$GLOBALS['dispatch_test']['now'] += 4 * HOUR_IN_SECONDS;
+$plugin->ai_client->script = array( new WP_Error( 'ai_rate_limit', 'Claude error: slow down.' ) );
+$second = $plugin->run( false );
+harness_check( empty( $second['success'] ) && ! empty( $second['retry_required'] ) && 0 === (int) ( $second['created'] ?? -1 ), 'a second passing failure the same day did not end as failed with nothing filed' );
+harness_check( 1 === count( $plugin->post_builder->html ) && array( 'https://example.com/story-4' ) === $plugin->feed_fetcher->seen, 'a second packet was filed the same day, or the waiting story was spent' );
+harness_check( 'ai_failed' === ( get_option( Lunara_Dispatch_Plugin::REPORT_OPTION, array() )['status'] ?? '' ), 'the second failure of the day has no status of its own' );
+
+// 7. The next site-local day may leave one packet again.
+$GLOBALS['dispatch_test']['now'] += 24 * HOUR_IN_SECONDS;
+$plugin->feed_fetcher->items = array( harness_story( 6, array( 'published_at' => gmdate( 'c', $GLOBALS['dispatch_test']['now'] - HOUR_IN_SECONDS ) ) ) );
+$plugin->ai_client->script   = array( new WP_Error( 'http_request_failed', 'cURL error 28: timed out' ) );
+$next_day = $plugin->run( false );
+harness_check( ! empty( $next_day['ai_fallback_used'] ) && 2 === count( $plugin->post_builder->html ), 'the next day did not get its one source packet' );
+
+// 8. The day's packet is used the moment it is filed. Here the image step
+// fails after the packet draft exists: the run ends as an internal error and
+// the story is not marked seen. A second passing failure the same day, with a
+// newer story on top of the feed, must not file a second packet.
+$GLOBALS['dispatch_test']['now'] += 24 * HOUR_IN_SECONDS;
+$day_start = $GLOBALS['dispatch_test']['now'];
+$plugin    = harness_plugin();
+$plugin->image_handler = new class() {
+	public function assign_images_to_posts() {
+		throw new RuntimeException( 'the image host timed out' );
+	}
+};
+$plugin->feed_fetcher->items = array( harness_story( 7, array( 'published_at' => gmdate( 'c', $day_start - HOUR_IN_SECONDS ) ) ) );
+$plugin->ai_client->script   = array( new WP_Error( 'ai_rate_limit', 'Claude error: slow down.' ) );
+$broken = $plugin->run( false );
+harness_check( empty( $broken['success'] ) && 'internal_error' === ( $broken['status'] ?? '' ) && 1 === count( $plugin->post_builder->html ), 'the run with a failing image step did not file its packet and then stop on the error' );
+harness_check( ! Lunara_Dispatch_Health::packet_allowed_today( $day_start ), 'a filed packet did not use the day\'s packet when a later step failed' );
+$GLOBALS['dispatch_test']['now'] += 4 * HOUR_IN_SECONDS;
+$plugin->image_handler       = new Harness_Images();
+$plugin->feed_fetcher->items = array( harness_story( 8, array( 'published_at' => gmdate( 'c', $GLOBALS['dispatch_test']['now'] - HOUR_IN_SECONDS ) ) ), harness_story( 7, array( 'published_at' => gmdate( 'c', $day_start - HOUR_IN_SECONDS ) ) ) );
+$plugin->ai_client->script   = array( new WP_Error( 'ai_rate_limit', 'Claude error: slow down.' ) );
+$again = $plugin->run( false );
+harness_check( 1 === count( $plugin->post_builder->html ) && 'ai_failed' === ( $again['status'] ?? '' ) && array() === $plugin->feed_fetcher->seen, 'a second source packet was filed on the day a packet run broke after its draft' );
+
+fwrite( STDOUT, "Dispatch AI fallback runtime passed: {$GLOBALS['dispatch_test']['checks']} checks.\n" );

@@ -104,6 +104,8 @@ class Dispatch_Worker_AI {
     }
 }
 
+// 3.5.0: the run reads its clock, the day's draft count and the health state.
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'dispatch-wp-stubs-fixture.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes/class-plugin.php';
 
 $plugin = Lunara_Dispatch_Plugin::instance();

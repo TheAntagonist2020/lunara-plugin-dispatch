@@ -92,8 +92,22 @@ $question['stake'] = 'Is this the boldest swing in modern horror?';
 $question_draft = Lunara_Dispatch_Local_Composer::compose( $question );
 cadence_check( is_array( $question_draft ) && false === strpos( $question_draft['html'], '?' ), 'a question in the stake is not added to the draft' );
 
+// 3.5.0: the composer is off the automatic path. A call without "manual" is
+// what a scheduled tick makes, and it files nothing.
+$automatic = Lunara_Dispatch_Cadence::fill_due_slots( array(
+	'now'        => $at( '20:05:00' ),
+	'filed'      => 0,
+	'candidates' => array( cadence_topic( 'news', 'news-eggers', 'Werwulf' ) ),
+	'insert'     => static function () {
+		cadence_check( false, 'an automatic call must not reach storage' );
+	},
+) );
+cadence_check( 0 === $automatic['created'] && 0 === $automatic['planned'] && ! empty( $automatic['errors'] ) && 'draft' === $automatic['post_status'], 'a call without "manual" files nothing and says why' );
+cadence_check( 0 === Lunara_Dispatch_Cadence::fill_due_slots()['created'], 'a bare call, as a scheduled tick makes it, files nothing' );
+
 $saved = array();
 $result = Lunara_Dispatch_Cadence::fill_due_slots( array(
+	'manual'     => true,
 	'now'        => $at( '20:05:00' ),
 	'filed'      => 0,
 	'candidates' => array(
@@ -108,10 +122,11 @@ $result = Lunara_Dispatch_Cadence::fill_due_slots( array(
 		return array( 'post_status' => 'draft', 'post_id' => count( $saved ), 'created' => true );
 	},
 ) );
-cadence_check( 3 === $result['created'] && 0 === $result['shortfall'] && true === $result['hold'] && 'draft' === $result['post_status'], 'an evening run with three topics files three held drafts' );
+cadence_check( 3 === $result['created'] && 0 === $result['shortfall'] && true === $result['hold'] && 'draft' === $result['post_status'], 'a manual evening call with three topics files three held drafts' );
 cadence_check( array( 'news', 'reviews', 'oscars' ) === $result['pillars'], 'the three drafts cover news, reviews, and the Oscars' );
 
 $again = Lunara_Dispatch_Cadence::fill_due_slots( array(
+	'manual'     => true,
 	'now'        => $at( '20:05:00' ),
 	'filed'      => 3,
 	'candidates' => array( cadence_topic( 'news', 'extra', 'Extra' ) ),
@@ -122,6 +137,7 @@ $again = Lunara_Dispatch_Cadence::fill_due_slots( array(
 cadence_check( 0 === $again['created'] && 0 === $again['planned'], 'once three drafts exist, the schedule files nothing else' );
 
 $borrowed = Lunara_Dispatch_Cadence::fill_due_slots( array(
+	'manual'     => true,
 	'now'    => $at( '20:05:00' ),
 	'filed'  => 0,
 	'candidates' => array(
@@ -136,6 +152,7 @@ cadence_check( 2 === $borrowed['created'] && 1 === $borrowed['shortfall'] && arr
 
 $GLOBALS['options']['lunara_journal_cadence_hold'] = '0';
 $released = Lunara_Dispatch_Cadence::fill_due_slots( array(
+	'manual'     => true,
 	'now'        => $at( '10:15:00' ),
 	'filed'      => 0,
 	'candidates' => array( cadence_topic( 'news', 'news-eggers', 'Werwulf' ) ),

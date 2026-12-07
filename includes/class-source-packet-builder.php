@@ -68,6 +68,49 @@ final class Lunara_Dispatch_Source_Packet_Builder {
 		return implode( "\n", $sections );
 	}
 
+	/**
+	 * The story inside a body, without the paragraphs build_html() writes into
+	 * every packet (the source note, the editorial brief, the link line, and
+	 * the stand-in for a missing description). Two packets about different
+	 * stories share all of that wording, so a comparison of topics must not
+	 * read it. A body with none of those paragraphs comes back unchanged.
+	 *
+	 * @param string $html Packet section body, or any stored entry body.
+	 * @return string
+	 */
+	public static function story_html( $html ) {
+		$html = (string) $html;
+		if ( false === stripos( $html, '<p' ) ) {
+			return $html;
+		}
+
+		$story = preg_replace_callback(
+			'/<p\b[^>]*>(.*?)<\/p>/is',
+			static function ( $match ) {
+				return self::is_template_paragraph( $match[1] ) ? '' : $match[0];
+			},
+			$html
+		);
+
+		return is_string( $story ) ? $story : $html;
+	}
+
+	/**
+	 * Whether a paragraph is one of the fixed paragraphs of build_html().
+	 *
+	 * @param string $inner_html Paragraph content.
+	 * @return bool
+	 */
+	private static function is_template_paragraph( $inner_html ) {
+		$text       = self::clean_text( $inner_html );
+		$note_close = ' preserved with this draft.';
+
+		return 0 === strpos( $text, 'Editorial brief: this is a source packet' )
+			|| 0 === strpos( $text, 'Original report:' )
+			|| 0 === strpos( $text, 'Dispatch received this report from ' )
+			|| ( 0 === strpos( $text, 'Reported by ' ) && substr( $text, -strlen( $note_close ) ) === $note_close );
+	}
+
 	private static function paragraph( $html ) {
 		return "\n<!-- wp:paragraph -->\n<p>" . $html . "</p>\n<!-- /wp:paragraph -->\n";
 	}

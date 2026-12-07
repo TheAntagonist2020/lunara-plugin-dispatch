@@ -149,10 +149,6 @@ function get_option( $key, $default = false ) {
     return $default;
 }
 
-function update_post_meta() {
-    return true;
-}
-
 function get_post_type( $post_id ) {
     return 91 === (int) $post_id ? 'journal' : 'post';
 }
@@ -164,8 +160,19 @@ function get_post_status( $post_id ) {
 $dispatch_filter_handler = null;
 $dispatch_filter_calls = array();
 $http_args_callback = null;
+// The Foundation ingest handler answers the ingest hook only. The run clock
+// (3.5.0) is fixed one hour after the source story's publication time.
+$dispatch_test_now = strtotime( '2026-08-14T18:11:23+00:00' );
+$dispatch_feed_lifetime_callback = null;
+$dispatch_feed_lifetime_at_fetch = null;
 function apply_filters( $hook, $value, ...$args ) {
-    global $dispatch_filter_handler, $dispatch_filter_calls;
+    global $dispatch_filter_handler, $dispatch_filter_calls, $dispatch_test_now;
+    if ( 'lunara_dispatch_now' === $hook ) {
+        return $dispatch_test_now;
+    }
+    if ( 'lunara_journal_foundation_ingest' !== $hook ) {
+        return $value;
+    }
     $dispatch_filter_calls[] = array( $hook, $value, $args );
     if ( is_callable( $dispatch_filter_handler ) ) {
         return $dispatch_filter_handler( $value, ...$args );
@@ -174,23 +181,32 @@ function apply_filters( $hook, $value, ...$args ) {
 }
 
 function add_filter( $hook, $callback ) {
-    global $http_args_callback;
+    global $http_args_callback, $dispatch_feed_lifetime_callback;
     if ( 'http_request_args' === $hook ) {
         $http_args_callback = $callback;
+    }
+    if ( 'wp_feed_cache_transient_lifetime' === $hook ) {
+        $dispatch_feed_lifetime_callback = $callback;
     }
     return true;
 }
 
 function remove_filter( $hook, $callback ) {
-    global $http_args_callback;
+    global $http_args_callback, $dispatch_feed_lifetime_callback;
     if ( 'http_request_args' === $hook && $http_args_callback === $callback ) {
         $http_args_callback = null;
+    }
+    if ( 'wp_feed_cache_transient_lifetime' === $hook && $dispatch_feed_lifetime_callback === $callback ) {
+        $dispatch_feed_lifetime_callback = null;
     }
     return true;
 }
 
+// WordPress asks the lifetime filter how long to keep the feed while it
+// fetches. 12 hours is its own default.
 function fetch_feed( $url ) {
-    global $http_args_callback;
+    global $http_args_callback, $dispatch_feed_lifetime_callback, $dispatch_feed_lifetime_at_fetch;
+    $dispatch_feed_lifetime_at_fetch = is_callable( $dispatch_feed_lifetime_callback ) ? $dispatch_feed_lifetime_callback( 12 * HOUR_IN_SECONDS, $url ) : 12 * HOUR_IN_SECONDS;
     return is_callable( $http_args_callback ) ? $http_args_callback( array(), $url ) : array();
 }
 
@@ -252,6 +268,8 @@ function dispatch_runtime_assert( $condition, $message, &$failures ) {
     }
 }
 
+// Post meta (the publish-gate verdict) and the remaining stand-ins.
+require_once __DIR__ . DIRECTORY_SEPARATOR . 'dispatch-wp-stubs-fixture.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes/class-control-plane-client.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes/class-journal-ingest-bridge.php';
 require_once $root . DIRECTORY_SEPARATOR . 'includes/class-post-builder.php';
@@ -442,13 +460,22 @@ $feed_args = $feed_method->invoke( $feed_fetcher, 'https://example.com/feed.xml'
 dispatch_runtime_assert( Lunara_Dispatch_Feed_Fetcher::MAX_FEED_BYTES === $feed_args['limit_response_size'], 'feed response byte budget was not applied', $failures );
 dispatch_runtime_assert( true === $feed_args['reject_unsafe_urls'] && 2 === $feed_args['redirection'], 'feed HTTP safety arguments were not applied', $failures );
 dispatch_runtime_assert( null === $http_args_callback, 'temporary feed HTTP filter leaked after fetch', $failures );
+// 3.5.0: a Dispatch feed read keeps the feed for 30 minutes, and only for
+// that read. Any other feed reader on the site keeps the WordPress default.
+dispatch_runtime_assert( 30 * 60 === $dispatch_feed_lifetime_at_fetch, 'a Dispatch feed read did not ask for a 30-minute feed cache', $failures );
+dispatch_runtime_assert( null === $dispatch_feed_lifetime_callback, 'the 30-minute feed cache leaked past the Dispatch feed read', $failures );
+fetch_feed( 'https://example.com/another-plugin-feed.xml' );
+dispatch_runtime_assert( 12 * HOUR_IN_SECONDS === $dispatch_feed_lifetime_at_fetch, 'a feed read outside Dispatch lost the WordPress default cache time', $failures );
 $source_origin = '';
 $source_image = $feed_fetcher->resolve_source_story_image( 'https://example.com/source-story', $source_origin );
 dispatch_runtime_assert( 'https://cdn.example.com/source-lead.jpg' === $source_image, 'source-story Open Graph image was not normalized correctly', $failures );
 dispatch_runtime_assert( 'article_open_graph' === $source_origin, 'source-story Open Graph origin was not retained', $failures );
 
 dispatch_runtime_assert( Lunara_Journal_Ingest_HTML::$calls > 0, 'Dispatch bypassed the canonical Foundation sanitizer', $failures );
-dispatch_runtime_assert( 'unchecked' === $payload['acf']['journal_validation_status'], 'HTML normalization incorrectly marked editorial validation complete', $failures );
+dispatch_runtime_assert( 'unchecked' === $payload['fields']['journal_validation_status'], 'HTML normalization incorrectly marked editorial validation complete', $failures );
+// 3.5.0: the field map travels as "fields". "acf" is the same map for one
+// release, so a Journal Foundation that still reads the old name loses nothing.
+dispatch_runtime_assert( isset( $payload['fields'], $payload['acf'] ) && $payload['fields'] === $payload['acf'] && ! empty( $payload['fields']['journal_source_items'] ), 'the field map is not sent under "fields" with "acf" as the same map', $failures );
 dispatch_runtime_assert( ! isset( $payload['meta_input']['dispatch_verified_at'] ) && ! isset( $payload['meta_input']['dispatch_ai_model'] ), 'Dispatch invented verification/model metadata', $failures );
 Lunara_Journal_Ingest_HTML::$error = new WP_Error( 'lunara_ingest_executable_html', 'Unsafe source HTML.' );
 $rejected_payload = Lunara_Dispatch_Journal_Ingest_Bridge::build_payload( 'Source story', '<script>bad</script>', $context );
@@ -490,7 +517,34 @@ if ( 1 === count( $single_entry_writes ) ) {
     dispatch_runtime_assert( 'A Film Finds Distribution, and the Terms Are the Story' === ( $single_write['title'] ?? '' ), 'the single entry headline did not become the draft title', $failures );
     dispatch_runtime_assert( false === stripos( (string) ( $single_write['content'] ?? '' ), '<h3' ), 'the single entry headline is repeated in the draft body', $failures );
     dispatch_runtime_assert( 'https://example.com/story' === ( $single_write['source_items'][0]['source_url'] ?? '' ), 'the single entry draft lost its source URL', $failures );
+
+    // 3.5.0: the body ends with the linked source credit, in the body and in
+    // the stored original copy. The excerpt and the deck are not the credit.
+    $credit = '<p>Source: <a href="https://example.com/story" rel="noopener noreferrer">Example Trade</a></p>';
+    $content = (string) ( $single_write['content'] ?? '' );
+    dispatch_runtime_assert( strlen( $content ) - strlen( $credit ) === strrpos( $content, $credit ) && 1 === substr_count( $content, 'https://example.com/story' ), 'the draft body does not end with one linked source credit', $failures );
+    dispatch_runtime_assert( $content === ( $single_write['fields']['journal_original_dispatch_copy'] ?? '' ), 'the stored original copy differs from the filed body', $failures );
+    dispatch_runtime_assert( false === strpos( (string) ( $single_write['excerpt'] ?? '' ), 'Source:' ) && 0 === strpos( (string) $single_write['excerpt'], 'Example Trade reports' ), 'the excerpt is not the opening of the written copy', $failures );
 }
+
+// 3.5.0: the real builder stores a publish-gate verdict on the draft it filed
+// and hands the same verdict to the run. This story's full text was never
+// read, so the draft is held, and the verdict says which check held it.
+$stored_gate = get_post_meta( 91, '_lunara_dispatch_publish_gate', true );
+$run_gates   = $single_builder->get_last_publish_gates();
+dispatch_runtime_assert( is_array( $stored_gate ) && array( 'passed', 'checks', 'checked_at', 'dispatch_version' ) === array_keys( $stored_gate ), 'the draft carries no publish-gate verdict in the contract shape', $failures );
+dispatch_runtime_assert( isset( $run_gates[91] ) && $run_gates[91] === $stored_gate, 'the run did not receive the verdict stored on the draft', $failures );
+dispatch_runtime_assert( false === ( $stored_gate['passed'] ?? null ) && false === ( $stored_gate['checks']['source_context']['ok'] ?? null ), 'a draft written without the full source story was not held', $failures );
+dispatch_runtime_assert( true === ( $stored_gate['checks']['source_credit']['ok'] ?? null ) && true === ( $stored_gate['checks']['model_written']['ok'] ?? null ) && true === ( $stored_gate['checks']['source_fresh']['ok'] ?? null ), 'the credit, the model path or the fresh source was not recognised on a real draft', $failures );
+dispatch_runtime_assert( gmdate( 'c', $dispatch_test_now ) === ( $stored_gate['checked_at'] ?? '' ) && LUNARA_DISPATCH_VERSION === ( $stored_gate['dispatch_version'] ?? '' ), 'the verdict does not carry its GMT time and the Dispatch version', $failures );
+
+// A body that already links the source story gets no second credit.
+$single_entry_writes = array();
+$linked_html = str_replace( 'Example Trade reports', '<a href="https://example.com/story/">Example Trade</a> reports', $single_entry_html );
+$linked_html = str_replace( 'A Film Finds Distribution, and the Terms Are the Story', 'The Rival Studio Buys a Different Festival Winner Outright', $linked_html );
+$linked_builder = new Lunara_Dispatch_Post_Builder();
+$linked_builder->split_into_individual_posts( $linked_html, array(), 'journal', 'draft', $context );
+dispatch_runtime_assert( 1 === count( $single_entry_writes ) && false === strpos( (string) $single_entry_writes[0]['content'], 'Source:' ) && 1 === substr_count( (string) $single_entry_writes[0]['content'], 'https://example.com/story' ), 'a body that already links its source got a second credit', $failures );
 $dispatch_filter_handler = null;
 
 if ( $failures ) {
