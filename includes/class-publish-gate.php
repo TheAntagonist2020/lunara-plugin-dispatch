@@ -4,7 +4,9 @@
  *
  * A fixed set of checks on one filed draft. Dispatch stores the verdict on
  * the draft and in the run report. Dispatch never publishes. Journal
- * Foundation reads the verdict and decides.
+ * Foundation 1.6.0 does not read the verdict. The release after it does, in
+ * its automatic publication lane, and decides. foundation_reader() says which
+ * of the two is on the site.
  *
  * The same class holds the source credit paragraph and the 36-hour source
  * rule, because the gate checks both.
@@ -44,6 +46,26 @@ final class Lunara_Dispatch_Publish_Gate {
 			'at the screening',
 			'at my screening',
 		);
+	}
+
+	/**
+	 * Who reads this verdict on the site. Journal Foundation 1.6.0 has no
+	 * reader. The release after it has the automatic publication lane, which
+	 * reads the same meta key in two of its three modes.
+	 *
+	 * @return string 'none' (no reader, or the lane is switched off), 'dry-run'
+	 *                (the lane decides and logs, and publishes nothing) or 'on'.
+	 */
+	public static function foundation_reader() {
+		$lane = 'Lunara_Journal_Autopublish';
+		if ( ! class_exists( $lane ) || ! defined( $lane . '::META_GATE' ) || self::META !== constant( $lane . '::META_GATE' ) ) {
+			return 'none';
+		}
+		$mode = method_exists( $lane, 'mode' ) ? (string) call_user_func( array( $lane, 'mode' ) ) : 'on';
+		if ( 'off' === $mode ) {
+			return 'none';
+		}
+		return 'on' === $mode ? 'on' : 'dry-run';
 	}
 
 	/**

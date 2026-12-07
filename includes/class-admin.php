@@ -354,6 +354,32 @@ class Lunara_Dispatch_Admin {
         ));
     }
 
+    /**
+     * What the screen may say about publication. Journal Foundation 1.6.0
+     * does not read the publish gate, so the screen must not say that it does.
+     *
+     * @param string $reader Lunara_Dispatch_Publish_Gate::foundation_reader().
+     * @return array gate (who reads the verdict), destination (who publishes).
+     */
+    public static function publication_notes($reader) {
+        if ('on' === $reader) {
+            return array(
+                'gate'        => 'Dispatch never publishes. Journal Foundation reads the publish gate on each draft and decides.',
+                'destination' => 'Journal Foundation decides publication.',
+            );
+        }
+        if ('dry-run' === $reader) {
+            return array(
+                'gate'        => 'Dispatch never publishes. Journal Foundation reads the publish gate on each draft and logs its decision. Its automatic publication is in dry-run mode and publishes nothing, so publication stays a person\'s decision.',
+                'destination' => 'Publication remains a person\'s editorial decision.',
+            );
+        }
+        return array(
+            'gate'        => 'Dispatch never publishes. It records the publish-gate verdict on each draft and prints it under Automation Health. The Journal Foundation on this site does not read the verdict: a draft the gate held looks like every other draft in the Journal Desk. Publication stays a person\'s decision, so read the verdict before you approve a draft.',
+            'destination' => 'Publication remains a person\'s editorial decision.',
+        );
+    }
+
     /* ──────────────────────────── RENDER ─────────────────────────────── */
 
     public function settings_page() {
@@ -417,6 +443,8 @@ class Lunara_Dispatch_Admin {
             ? '$' . number_format((float) $last_ai_usage['estimated_cost_usd'], 4)
             : 'not recorded';
         $status_label = method_exists($this->plugin, 'get_status_label') ? $this->plugin->get_status_label($post_status) : $post_status;
+        // 3.5.0: what the screen says about publication follows the Journal Foundation on the site.
+        $publication_notes = self::publication_notes(Lunara_Dispatch_Publish_Gate::foundation_reader());
         $system_prompt = !$foundation_ready && class_exists('Lunara_Dispatch_Prompts') ? Lunara_Dispatch_Prompts::system_prompt() : '';
         $prompt_override = $foundation_ready ? '' : get_option('lunara_dispatch_system_prompt_override', '');
         $prompt_mode = $foundation_ready
@@ -433,7 +461,7 @@ class Lunara_Dispatch_Admin {
         <div style="background-color: #0a1520; color: #ffffff; padding: 20px; font-family: Georgia, serif; line-height: 1.7;">
             <h1 style="color: #c9a961; font-family: 'Trebuchet MS', sans-serif; text-transform: uppercase;">Lunara Film Dispatch Automation</h1>
             <p style="color:#cccccc;">Multi-source film-news aggregation, written in the Lunara Film Journal voice. Each Journal story becomes its own <?php echo esc_html($status_label); ?> post with that exact source story's lead image set as featured when the page exposes one.</p>
-            <p style="color:#cccccc;">The automatic Journal is news written by the model from fresh sources. Each scheduled run takes one source story no older than 36 hours and files one draft with a linked source credit. Dispatch never publishes. Journal Foundation reads the publish gate on each draft and decides.</p>
+            <p style="color:#cccccc;">The automatic Journal is news written by the model from fresh sources. Each scheduled run takes one source story no older than 36 hours and files one draft with a linked source credit. <?php echo esc_html($publication_notes['gate']); ?></p>
             <?php if ($foundation_ready) : ?>
                 <div style="margin:16px 0 22px; padding:14px 18px; border:1px solid rgba(201,169,97,.35); background:rgba(201,169,97,.08); color:#ffffff;">
                     <strong>Managed by Journal Control Plane.</strong> Workflow settings have one authoritative home. Dispatch keeps provider keys, diagnostics, manual runs, and the visual queue here. <a style="color:#c9a961;" href="<?php echo esc_url(admin_url('edit.php?post_type=journal&page=lunara-journal-control-plane')); ?>">Open Journal Control Plane</a>.
@@ -585,7 +613,7 @@ class Lunara_Dispatch_Admin {
                     <?php $this->row('Pitch Mode', $pitch_mode_field); ?>
                     <?php $this->row('Publication hold', $cadence_hold_field); ?>
                     <?php
-                    $this->row('Editorial Destination', '<strong style="color:#fff;">Journal drafts only</strong><p style="color:#cccccc;font-size:13px;margin:6px 0 0;">Dispatch cannot publish or target another post type. Journal Foundation decides publication.</p>');
+                    $this->row('Editorial Destination', '<strong style="color:#fff;">Journal drafts only</strong><p style="color:#cccccc;font-size:13px;margin:6px 0 0;">Dispatch cannot publish or target another post type. ' . esc_html($publication_notes['destination']) . '</p>');
 
                     $opts = '';
                     foreach (array('daily' => 'Daily', 'twice_daily' => 'Twice Daily (every 12h)', 'every_4_hours' => 'Every 4 Hours', 'every_2_hours' => 'Every 2 Hours') as $val => $label) {
@@ -671,7 +699,7 @@ class Lunara_Dispatch_Admin {
             <?php endif; ?>
 
             <h2 style="color:#c9a961; font-family:'Trebuchet MS',sans-serif; text-transform:uppercase; border-bottom:1px solid #c9a961; padding-bottom:6px; margin-top:40px;">Manual Run</h2>
-            <p style="color:#cccccc;">Queues a bounded background run immediately. A manual run may go past the daily limit of scheduled runs and stops at twice that limit. Dispatch creates Journal drafts only; Journal Foundation decides publication.</p>
+            <p style="color:#cccccc;">Queues a bounded background run immediately. A manual run may go past the daily limit of scheduled runs and stops at twice that limit. Dispatch creates Journal drafts only. <?php echo esc_html($publication_notes['destination']); ?></p>
             <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center;">
                 <button id="lunara-dispatch-run-now" type="button" <?php disabled(!$foundation_ready); ?> style="background-color:#c9a961; color:#0a1520; font-family:'Trebuchet MS',sans-serif; text-transform:uppercase; border:none; padding:10px 20px; cursor:pointer;"><?php echo esc_html($foundation_ready ? 'Queue Run' : 'Foundation Required'); ?></button>
                 <button id="lunara-dispatch-reset-seen" type="button" style="background-color:transparent; color:#c9a961; font-family:'Trebuchet MS',sans-serif; text-transform:uppercase; border:1px solid #c9a961; padding:10px 20px; cursor:pointer;">Reset Seen Sources</button>

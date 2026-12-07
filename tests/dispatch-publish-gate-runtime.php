@@ -2,9 +2,10 @@
 /**
  * The publish gate and the source credit (3.5.0).
  *
- * Dispatch stores a verdict on each draft it files. Journal Foundation reads
- * it and decides. This test gives the gate one good draft, then breaks one
- * thing at a time and expects that check, and only that check, to fail.
+ * Dispatch stores a verdict on each draft it files. Journal Foundation 1.6.0
+ * does not read it; the release after it does, and decides. This test gives
+ * the gate one good draft, then breaks one thing at a time and expects that
+ * check, and only that check, to fail.
  *
  * Run: php tests/dispatch-publish-gate-runtime.php
  */
@@ -243,5 +244,19 @@ gate_check( array( 'post_id' => 701, 'passed' => false, 'failed' => array( 'sour
 // A draft that never went through the model path gets a refusal in the same shape.
 $refusal = Lunara_Dispatch_Publish_Gate::refusal( 'The local composer wrote this draft. The model did not.' );
 gate_check( false === $refusal['passed'] && array( 'model_written' ) === gate_failed( $refusal ) && array( 'passed', 'checks', 'checked_at', 'dispatch_version' ) === array_keys( $refusal ), 'a refusal is not a failing verdict in the contract shape' );
+
+// --- Who reads the verdict -------------------------------------------------
+
+// Journal Foundation 1.6.0 has no reader. A class with the lane's name that
+// reads another meta key is not a reader of this verdict either. The modes of
+// a real reader are in tests/dispatch-foundation-ownership-runtime.php.
+gate_check( 'none' === Lunara_Dispatch_Publish_Gate::foundation_reader(), 'a site with no automatic publication lane has a reader of the verdict' );
+if ( ! class_exists( 'Lunara_Journal_Autopublish' ) ) {
+	final class Lunara_Journal_Autopublish {
+		const META_GATE = '_some_other_verdict';
+		public static function mode() { return 'on'; }
+	}
+}
+gate_check( 'none' === Lunara_Dispatch_Publish_Gate::foundation_reader(), 'a lane that reads another meta key counts as a reader of this verdict' );
 
 fwrite( STDOUT, "Dispatch publish gate runtime passed: {$GLOBALS['dispatch_test']['checks']} checks.\n" );

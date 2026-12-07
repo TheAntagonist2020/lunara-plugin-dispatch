@@ -330,6 +330,62 @@ dispatch_admin_assert( 1 === preg_match( '/<strong>Drafts filed today:<\/strong>
 dispatch_admin_assert( false !== strpos( $ready_html, '<strong>Last feed errors:</strong> None.' ) && false !== strpos( $ready_html, 'No draft was checked in the last run.' ), 'A clean run report did not read as clean.' );
 dispatch_admin_assert( false !== strpos( $ready_html, '<strong>AI provider failure on record:</strong> None.' ), 'A site with no AI failure did not say so.' );
 
+// A history line that Dispatch 3.4.8 wrote has no status code. Its runs that
+// were told not to write (switched off, locked) are not counted on the screen.
+$history_before_old_lines = Lunara_Dispatch_Plugin::$history;
+array_unshift(
+	Lunara_Dispatch_Plugin::$history,
+	array( 'timestamp_gmt' => '2026-11-11 13:10:00', 'success' => false, 'created' => 0, 'message' => 'Automation is disabled. Enable it in settings or use Run Now.' ),
+	array( 'timestamp_gmt' => '2026-11-11 12:10:00', 'success' => false, 'created' => 0, 'message' => 'Another dispatch run is already in progress. Try again in a minute.' )
+);
+ob_start();
+$admin->settings_page();
+$old_lines_html = ob_get_clean();
+dispatch_admin_assert( 1 === preg_match( $quiet_line_pattern, $old_lines_html, $old_lines_line ) && '3' === trim( $old_lines_line[2] ), 'A switched-off run and a locked run of 3.4.8 were counted as runs that should have written a draft.' );
+Lunara_Dispatch_Plugin::$history = $history_before_old_lines;
+
+// What the screen says about publication follows the Journal Foundation on
+// the site. Journal Foundation 1.6.0 has no reader of the publish gate, so the
+// screen must not say that Foundation reads the verdict or decides.
+$publication_claims = static function ( $html ) {
+	return array(
+		'reads'   => false !== strpos( $html, 'Journal Foundation reads the publish gate' ),
+		'decides' => false !== strpos( $html, 'Journal Foundation decides publication.' ),
+		'unread'  => false !== strpos( $html, 'The Journal Foundation on this site does not read the verdict' ),
+		'person'  => false !== strpos( $html, 'Publication remains a person&#039;s editorial decision.' ),
+	);
+};
+dispatch_admin_assert( 'none' === Lunara_Dispatch_Publish_Gate::foundation_reader(), 'A site with no automatic publication lane reports a reader of the publish gate.' );
+dispatch_admin_assert( array( 'reads' => false, 'decides' => false, 'unread' => true, 'person' => true ) === $publication_claims( $ready_html ), 'Next to a Journal Foundation that does not read the publish gate, the screen says that it does, or does not say that a person decides.' );
+dispatch_admin_assert( false !== strpos( $ready_html, 'Dispatch never publishes.' ), 'The screen no longer says that Dispatch never publishes.' );
+
+// The Journal Foundation release after 1.6.0 carries the lane that reads the
+// verdict. Its mode decides what is true: off, dry-run or on. The class is
+// declared here, at run time, so the renders above ran without it.
+if ( ! class_exists( 'Lunara_Journal_Autopublish' ) ) {
+	final class Lunara_Journal_Autopublish {
+		const META_GATE = '_lunara_dispatch_publish_gate';
+		public static $mode = 'dry-run';
+		public static function mode() { return self::$mode; }
+	}
+}
+$publication_cases = array(
+	'off'     => array( 'none', array( 'reads' => false, 'decides' => false, 'unread' => true, 'person' => true ) ),
+	'dry-run' => array( 'dry-run', array( 'reads' => true, 'decides' => false, 'unread' => false, 'person' => true ) ),
+	'on'      => array( 'on', array( 'reads' => true, 'decides' => true, 'unread' => false, 'person' => false ) ),
+);
+foreach ( $publication_cases as $lane_mode => $expected ) {
+	Lunara_Journal_Autopublish::$mode = $lane_mode;
+	ob_start();
+	$admin->settings_page();
+	$lane_html = ob_get_clean();
+	dispatch_admin_assert( $expected[0] === Lunara_Dispatch_Publish_Gate::foundation_reader(), 'The reader of the publish gate is wrong for a lane in mode ' . $lane_mode . '.' );
+	dispatch_admin_assert( $expected[1] === $publication_claims( $lane_html ), 'The screen does not say what is true about publication for a lane in mode ' . $lane_mode . '.' );
+	dispatch_admin_assert( false === strpos( $lane_html, 'dry-run mode' ) || 'dry-run' === $lane_mode, 'The screen names dry-run mode for a lane in mode ' . $lane_mode . '.' );
+}
+// The rest of this file runs as a site with Journal Foundation 1.6.0 does.
+Lunara_Journal_Autopublish::$mode = 'off';
+
 $clean_report = Lunara_Dispatch_Plugin::$report;
 Lunara_Dispatch_Plugin::$report = array_merge( $clean_report, array(
 	'feed_errors'   => array( 'Trade <b>One</b>' => 'A feed could not be read <script>x</script>' ),
