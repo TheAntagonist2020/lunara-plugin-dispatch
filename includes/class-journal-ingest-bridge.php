@@ -7,6 +7,12 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 final class Lunara_Dispatch_Journal_Ingest_Bridge {
+    // Match the native Journal reader when it is installed.
+    private const MAX_STORED_SOURCE_ROWS = 50;
+
+    /** Sub-fields of one stored source row, in the order Journal Foundation stores them. */
+    const SOURCE_ROW_KEYS = array( 'source_headline', 'source_publication', 'source_author', 'source_url', 'source_published_at', 'source_reliability', 'source_excerpt' );
+
     public static function build_payload( $title, $body, array $run_context = array(), $section_index = 0 ) {
         $title = trim( wp_strip_all_tags( (string) $title ) );
         // Foundation owns both the ingestion schema and the only draft writer.
@@ -126,6 +132,57 @@ final class Lunara_Dispatch_Journal_Ingest_Bridge {
             return new WP_Error( 'lunara_dispatch_bridge_missing', 'Dispatch cannot reach the active Journal Foundation.' );
         }
         return Lunara_Dispatch_Control_Plane_Client::ingest_foundation_draft( $payload );
+    }
+
+    /**
+     * The stored source rows of a Journal entry, from post meta only.
+     *
+     * Journal Foundation 1.6.0 owns the reader. Without it, Dispatch reads the
+     * two shapes the entries carry: a plain list of rows, or a row count in
+     * journal_source_items with one meta key per cell
+     * (journal_source_items_0_source_url and so on).
+     *
+     * @param int $post_id Journal entry ID.
+     * @return array[] Rows keyed by SOURCE_ROW_KEYS.
+     */
+    public static function read_source_items( $post_id ) {
+        $post_id = (int) $post_id;
+        if ( $post_id <= 0 ) {
+            return array();
+        }
+        if ( class_exists( 'Lunara_Journal_Fields' ) && is_callable( array( 'Lunara_Journal_Fields', 'get' ) ) ) {
+            $rows = Lunara_Journal_Fields::get( $post_id, 'journal_source_items' );
+            return is_array( $rows ) ? array_values( array_filter( $rows, 'is_array' ) ) : array();
+        }
+
+        $stored = get_post_meta( $post_id, 'journal_source_items', true );
+        $rows   = array();
+        if ( is_array( $stored ) ) {
+            foreach ( $stored as $row ) {
+                if ( is_array( $row ) ) {
+                    $rows[] = self::source_row( $row );
+                }
+            }
+            return $rows;
+        }
+        // The row-count shape. The count is bounded; a stray number never loops far.
+        $count = is_scalar( $stored ) && ctype_digit( (string) $stored ) ? min( self::MAX_STORED_SOURCE_ROWS, (int) $stored ) : 0;
+        for ( $index = 0; $index < $count; $index++ ) {
+            $row = array();
+            foreach ( self::SOURCE_ROW_KEYS as $key ) {
+                $row[ $key ] = get_post_meta( $post_id, 'journal_source_items_' . $index . '_' . $key, true );
+            }
+            $rows[] = self::source_row( $row );
+        }
+        return $rows;
+    }
+
+    private static function source_row( array $row ) {
+        $clean = array();
+        foreach ( self::SOURCE_ROW_KEYS as $key ) {
+            $clean[ $key ] = isset( $row[ $key ] ) && is_scalar( $row[ $key ] ) ? (string) $row[ $key ] : '';
+        }
+        return $clean;
     }
 
     private static function select_source_items( $title, $body, array $items, $section_index ) {
