@@ -75,7 +75,7 @@ class Lunara_Dispatch_Pitches {
                 return $result;
             }
 
-            $value = maybe_serialize( self::trim_decided( $pitches ) );
+            $value = maybe_serialize( self::trim_decided( $pitches, $before ) );
             if ( null === $raw ) {
                 $saved = $wpdb->query( $wpdb->prepare(
                     "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
@@ -101,15 +101,28 @@ class Lunara_Dispatch_Pitches {
         throw new RuntimeException( 'The Dispatch pitch inbox could not be saved. Refresh and try again.' );
     }
 
-    private static function trim_decided( array $pitches ) {
-        // Keep every open pitch; trim the oldest decided ones past the limit.
-        if ( count( $pitches ) > self::LIMIT ) {
-            $open    = array_values( array_filter( $pitches, array( __CLASS__, 'is_open' ) ) );
-            $decided = array_values( array_filter( $pitches, function ( $p ) { return ! self::is_open( $p ); } ) );
-            $room    = max( 0, self::LIMIT - count( $open ) );
-            $pitches = array_merge( $open, array_slice( $decided, -$room ) );
+    private static function trim_decided( array $pitches, array $before ) {
+        // Open pitches used to consume the history budget. Crossing from 150
+        // open pitches to 149 could then discard the very decision just saved.
+        $previous = array();
+        foreach ( $before as $pitch ) {
+            if ( is_array( $pitch ) && ! self::is_open( $pitch ) ) {
+                $previous[ $pitch['id'] ] = true;
+            }
         }
-        return array_values( $pitches );
+        $open = $history = $closed_now = array();
+        foreach ( $pitches as $pitch ) {
+            if ( self::is_open( $pitch ) ) {
+                $open[] = $pitch;
+            } elseif ( isset( $previous[ $pitch['id'] ] ) ) {
+                $history[] = $pitch;
+            } else {
+                $closed_now[] = $pitch;
+            }
+        }
+        // Roll larger legacy histories forward one decision at a time.
+        $limit = max( self::LIMIT, count( $history ), count( $closed_now ) );
+        return array_merge( $open, array_slice( array_merge( $history, $closed_now ), -$limit ) );
     }
 
     private static function is_open( $pitch ) {

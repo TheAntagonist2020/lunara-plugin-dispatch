@@ -456,6 +456,25 @@ $batch = pitch_pending_request( array( 'pass' => $ten ) );
 pitch_check( 10 === $batch['passed'] && 'passed' === pitch_by_title( 'Story 110' )['status'], 'full batch was truncated or cached state was stale' );
 pitch_check( 'passed' === pitch_by_title( 'Story 100' )['status'] && count( $large_inbox ) === count( Lunara_Dispatch_Pitches::all() ), 'decision dropped old records in an oversized inbox' );
 
+// Crossing the history limit must preserve the newest decision, even if
+// that story was one of the first pitches ever filed.
+$remaining = array();
+foreach ( Lunara_Dispatch_Pitches::all() as $row ) {
+    if ( 'pending' === $row['status'] ) {
+        $remaining[] = $row['id'];
+    }
+}
+$keep_pending = Lunara_Dispatch_Pitches::LIMIT - Lunara_Dispatch_Pitches::count_status( 'approved' );
+foreach ( array_chunk( array_slice( $remaining, $keep_pending ), 10 ) as $ids ) {
+    Lunara_Dispatch_Pitches::decide_pending( array(), $ids );
+}
+$recent = pitch_pending_request( array( 'pass' => array( $remaining[0] ) ) );
+$closed = Lunara_Dispatch_Pitches::count_status( 'passed' )
+    + Lunara_Dispatch_Pitches::count_status( 'written' )
+    + Lunara_Dispatch_Pitches::count_status( 'skipped' );
+pitch_check( 1 === $recent['passed'] && Lunara_Dispatch_Pitches::LIMIT === $closed, 'transition lost decision history' );
+pitch_check( in_array( $remaining[0], array_column( Lunara_Dispatch_Pitches::all(), 'id' ), true ), 'new decision disappeared at history limit' );
+
 if ( $pitch_failures ) {
     fwrite( STDERR, "Dispatch pitch runtime failed:\n- " . implode( "\n- ", $pitch_failures ) . "\n" );
     exit( 1 );
