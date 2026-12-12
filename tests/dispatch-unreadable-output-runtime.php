@@ -68,8 +68,13 @@ function add_option( $key, $value ) {
     $unreadable_options[ $key ] = $value;
     return true;
 }
+function maybe_serialize( $value ) { return serialize( $value ); }
+function maybe_unserialize( $value ) { return unserialize( $value, array( 'allowed_classes' => false ) ); }
 function get_option( $key, $default = false ) {
     global $unreadable_options;
+    if ( 'lunara_dispatch_pitches' === $key && isset( $unreadable_options[ $key ] ) ) {
+        return maybe_unserialize( $unreadable_options[ $key ] );
+    }
     return array_key_exists( $key, $unreadable_options ) ? $unreadable_options[ $key ] : $default;
 }
 function update_option( $key, $value ) {
@@ -90,6 +95,9 @@ class Unreadable_Wpdb {
     public function query( $prepared ) {
         global $unreadable_options;
         list( $sql, $args ) = $prepared;
+        if ( 0 === strpos( $sql, 'INSERT IGNORE' ) ) {
+            return (int) add_option( $args[0], $args[1] );
+        }
         if ( 0 === strpos( $sql, 'UPDATE' ) ) {
             if ( ( $unreadable_options[ $args[1] ] ?? null ) !== $args[2] ) {
                 return 0;
