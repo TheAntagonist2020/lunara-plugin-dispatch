@@ -299,6 +299,9 @@ class Lunara_Dispatch_Plugin {
     }
 
     public static function on_deactivate() {
+        if (defined('LUNARA_JOURNAL_FOUNDATION_DISPATCH_EMBEDDED') && LUNARA_JOURNAL_FOUNDATION_DISPATCH_EMBEDDED) {
+            return;
+        }
         wp_clear_scheduled_hook(self::CRON_HOOK);
         wp_clear_scheduled_hook(self::MANUAL_CRON_HOOK);
     }
