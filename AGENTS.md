@@ -169,13 +169,11 @@ Oscars Ledger 2.8.28, Core 0.8.18).
    (Ledger `tests/ledger-routes-browser.js`); a stylesheet change is proven
    pixel-neutral with before/after screenshots.
 
-## Frozen
+## Feature freeze — lifted 2026-12-20
 
-The site's feature set is frozen as of 2026-10-10. Defect fixes ship any time.
-A new feature needs three lines in `docs/PARKING.md` (theme repo) — what a
-visitor gains, what it costs to build, what it costs to keep — and Dalton's
-yes; features batch into at most one release a quarter. The plan is Dalton's
-doc "What Done Looks Like".
+Dalton lifted the 2026-10-10 feature freeze and retired `docs/PARKING.md` on
+2026-12-20. New features ship through the normal PR, CI, merge, and manual
+deploy loop once confirmed by Dalton.
 
 ## Status (keep these lines true)
 
